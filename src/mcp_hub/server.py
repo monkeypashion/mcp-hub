@@ -11,6 +11,7 @@ Backed by SQLite for persistence across restarts.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hashlib
 import json
 import logging
@@ -1781,6 +1782,90 @@ _ensure_url_identity_patched()
 
 
 # ---------------------------------------------------------------------------
+# GET-stream takeover — a reconnecting listener REPLACES a stale one
+# ---------------------------------------------------------------------------
+# 2026-12-07 05:01:19Z a network blip between dev-vm-1 and prod-1 dropped
+# every lane's GET /mcp listener at once. Each client retried within ~30s and
+# got 409 "Only one SSE stream is allowed per session": the hub had not yet
+# noticed the old socket was dead, so the old listener still held the slot.
+# Claude Code gives up after 2 retries ("SSE GET-stream reconnection
+# exhausted; leaving transport up"), and never tries again. Result: tools
+# kept working, wakes were dead, ✖ REBIND everywhere, and register() could
+# not fix it (it is a POST; it opens no listener). The operator went pane to
+# pane running /mcp reconnect.
+#
+# A client asking for a new listener on its own session is proof the old one
+# is dead FROM ITS SIDE: it holds one at a time. So the new GET supersedes
+# the old instead of being refused.
+#
+# The guard on cleanup is what makes this safe. The superseded writer's
+# `finally` calls _clean_up_memory_streams(GET_STREAM_KEY) by KEY, whenever
+# it gets round to it, which can be after the new listener has registered
+# under that same key. Unguarded, the old listener's exit would tear down
+# the new one. Each GET runs under its own generation token (a contextvar,
+# inherited by the writer task the response spawns); a GET-key cleanup from
+# a generation that is no longer current is skipped.
+_get_takeover_patched = False
+_GET_GEN: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "mcp_hub_get_generation", default=None
+)
+_GET_OWNER_ATTR = "_mcp_hub_get_owner"
+
+
+def _ensure_get_takeover_patched() -> None:
+    global _get_takeover_patched
+    if _get_takeover_patched:
+        return
+    from mcp.server.streamable_http import StreamableHTTPServerTransport
+
+    original_get = StreamableHTTPServerTransport._handle_get_request
+    original_cleanup = StreamableHTTPServerTransport._clean_up_memory_streams
+
+    async def patched_cleanup(self, request_id):  # type: ignore[no-untyped-def]
+        if request_id == GET_STREAM_KEY:
+            gen = _GET_GEN.get()
+            if gen is not None and gen is not getattr(self, _GET_OWNER_ATTR, None):
+                # A superseded listener exiting: its streams were closed at
+                # takeover; the slot belongs to its successor now.
+                return
+        await original_cleanup(self, request_id)
+
+    async def patched_get(self, request, send):  # type: ignore[no-untyped-def]
+        # A replay request (Last-Event-ID) never claims the slot; leave it
+        # exactly as the SDK handles it.
+        # Nor does a request the SDK will refuse anyway (no SSE in Accept):
+        # a malformed GET must not cost a healthy listener its slot.
+        if request.headers.get("last-event-id") or not self._check_accept_headers(request)[1]:
+            return await original_get(self, request, send)
+        old = self._request_streams.pop(GET_STREAM_KEY, None)
+        if old is not None:
+            for stream in old:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001 — already closed is fine
+                    pass
+            logger.info(
+                "GET-stream takeover: session %s reconnected its listener; "
+                "stale one superseded (was a 409)",
+                getattr(self, "mcp_session_id", "?"),
+            )
+        gen = object()
+        setattr(self, _GET_OWNER_ATTR, gen)
+        token = _GET_GEN.set(gen)
+        try:
+            return await original_get(self, request, send)
+        finally:
+            _GET_GEN.reset(token)
+
+    StreamableHTTPServerTransport._handle_get_request = patched_get  # type: ignore[method-assign]
+    StreamableHTTPServerTransport._clean_up_memory_streams = patched_cleanup  # type: ignore[method-assign]
+    _get_takeover_patched = True
+
+
+_ensure_get_takeover_patched()
+
+
+# ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
 
@@ -2673,7 +2758,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
 
         if wakeable:
             return "recipient online"
-        return "recipient online but NOT push-bound — may need a relaunch"
+        # Not "may need a relaunch": a lane online with no listener has lost
+        # its GET stream (the 2026-12-07 blip). /mcp reconnect reopens it; a
+        # relaunch is the heavy cure, and this receipt sent lanes reaching
+        # for it while the operator was fixing them pane by pane.
+        return (
+            "recipient online but NOT push-bound — it sees this at its next "
+            "turn; its wake stream needs `/mcp reconnect hub` in its pane, "
+            "not a relaunch"
+        )
 
     def _ago(ts: float | None) -> str:
         """Human-readable age, for receipts that must DATE an absence.

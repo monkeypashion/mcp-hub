@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(not SQUAD.exists(), reason="squad script not pre
 
 
 def _action(state: str, struck: int, args: str, idle: int,
-            nudges: int = 0) -> str:
+            nudges: int = 0, reconnects: int = 0) -> str:
     """One verdict, from the real script.
 
     Sourced with `help` so the dispatch runs a branch that only prints usage —
@@ -42,8 +42,9 @@ def _action(state: str, struck: int, args: str, idle: int,
     """
     res = subprocess.run(
         ["bash", "-c",
-         'source "$1" help >/dev/null 2>&1; heal_action "$2" "$3" "$4" "$5" "$6"',
-         "_", str(SQUAD), state, str(struck), args, str(idle), str(nudges)],
+         'source "$1" help >/dev/null 2>&1; heal_action "$2" "$3" "$4" "$5" "$6" "$7"',
+         "_", str(SQUAD), state, str(struck), args, str(idle), str(nudges),
+         str(reconnects)],
         capture_output=True, text=True, timeout=60,
     )
     assert res.returncode == 0, res.stderr
@@ -66,9 +67,37 @@ def test_the_same_agent_WITH_the_resume_flag_is_relaunched():
 
 def test_an_unwakeable_agent_is_judged_the_same_way_as_an_offline_one():
     """Both mean 'the hub cannot reach it'. A rule that fired for one and not
-    the other would leave half the population in the old forever-nudge."""
-    assert _action("unwakeable", 1, COMMS, 1) == "blocked"
-    assert _action("unwakeable", 1, f"{RESUME} {COMMS}", 1) == "relaunch"
+    the other would leave half the population in the old forever-nudge.
+    (Once its one reconnect is spent — the reconnect is unwakeable-only.)"""
+    assert _action("unwakeable", 1, COMMS, 1, reconnects=1) == "blocked"
+    assert _action("unwakeable", 1, f"{RESUME} {COMMS}", 1, reconnects=1) == "relaunch"
+
+
+# ---- unwakeable: /mcp reconnect hub before anything else -------------------
+# 2026-12-07: a blip left the client's wake stream dead for good. register()
+# cannot reopen it, so heal's "re-register" nudges ran out of budget while the
+# operator went pane to pane typing /mcp reconnect hub. Operator-granted.
+
+def test_an_unwakeable_idle_agent_gets_a_reconnect_first():
+    for struck in (0, 1):
+        for args in ("", COMMS, f"{RESUME} {COMMS}"):
+            assert _action("unwakeable", struck, args, 1) == "reconnect"
+
+
+def test_the_reconnect_is_tried_once_per_life_then_the_old_ladder():
+    assert _action("unwakeable", 0, f"{RESUME} {COMMS}", 1, reconnects=1) == "nudge"
+    assert _action("unwakeable", 1, f"{RESUME} {COMMS}", 1, reconnects=1) == "relaunch"
+
+
+def test_a_busy_pane_is_never_typed_into_even_for_a_reconnect():
+    assert _action("unwakeable", 0, COMMS, 0) == "defer"
+
+
+def test_an_OFFLINE_agent_never_gets_a_reconnect():
+    """Offline means no status file / no process talking to the hub; a slash
+    command into that pane cures nothing."""
+    assert _action("offline", 0, f"{RESUME} {COMMS}", 1) != "reconnect"
+    assert _action("offline", 1, f"{RESUME} {COMMS}", 1) == "relaunch"
 
 
 # ---- the first strike is still worth taking --------------------------------
@@ -153,7 +182,7 @@ def test_every_verdict_has_an_arm_in_the_pass_that_consumes_it():
     verdicts = {ln.split("echo", 1)[1].split(";")[0].strip()
                 for ln in fn.splitlines() if "echo " in ln}
     assert verdicts == {"daemon", "defer", "relaunch", "blocked", "nudge",
-                        "spent"}, verdicts
+                        "spent", "reconnect"}, verdicts
     consumer = body.split('case "$(heal_action', 1)[1].split("\n              esac", 1)[0]
     for v in verdicts:
         assert f"\n              {v})" in consumer, \

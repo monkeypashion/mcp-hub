@@ -141,6 +141,47 @@ has_resume() {
   case " $(field "$1" 4) " in *" $RESUME_FLAG "*) return 0 ;; *) return 1 ;; esac
 }
 
+# REMOTE ACCESS: does a relaunch start this agent with Claude Code's Remote
+# Control, so the operator can drive the session from claude.ai instead of this
+# box's terminal? A third thing living in the same field, and a third KIND of
+# thing: comms is a capability, --continue is lifecycle policy, this is REACH.
+#
+# Deliberately NOT gated on hub opt-in, unlike arm_comms. Remote access is a
+# property of the terminal session, not of hub membership; gating it on the hub
+# roster would leave rows the cockpit offers a Restart for (unifrog, health)
+# coming back unreachable with nothing saying why — the "delivered live" shape
+# in a new costume, an instrument wrong about its subject.
+REMOTE_FLAG="--remote-control"
+has_remote() {
+  container_of "$1" >/dev/null && return 0
+  case "$(field "$1" 4)" in *--remote-control*) return 0 ;; *) return 1 ;; esac
+}
+
+# The OFF switch. Arming reaches every non-container row by design, so there has
+# to be a way to say no, or the only way to keep a lane off remote access is to
+# hand-edit its args and watch the next restart re-arm them. Lives in
+# ~/.mcp-hub/config.json beside `projects` — the same file, read the same way,
+# no new verb and nothing committed to any repo:
+#
+#   { "remote_exclude": ["grandpa-dev-vm-1"] }
+#
+# Empty/absent means exclude nobody. The list is the OPERATOR'S to write: this
+# function only honours it.
+remote_excluded() {
+  local cfg="$HOME/.mcp-hub/config.json"
+  [ -f "$cfg" ] || return 1
+  python3 - "$cfg" "$1" <<'PYEOF'
+import json, pathlib, sys
+cfg, agent = pathlib.Path(sys.argv[1]), sys.argv[2]
+try:
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    excluded = data.get("remote_exclude") or []
+except Exception:
+    sys.exit(1)
+sys.exit(0 if agent in excluded else 1)
+PYEOF
+}
+
 # What heal should DO about one unhealthy agent. PURE — no tmux, no pane, no
 # side effects — so the rule can be asserted directly instead of only through a
 # live squad with real sessions. Same argument fleet_tree.py makes about the
@@ -157,6 +198,16 @@ has_resume() {
 #   defer     busy: never type over a dialog or kill a live turn
 #   relaunch  the nudge failed and the roster permits a resuming restart
 #   blocked   the nudge failed, a restart IS the cure, the roster forbids it
+#   reconnect UNWAKEABLE (online, no listener) and not yet reconnected this
+#             life: type `/mcp reconnect hub`. The only cure for a client
+#             that stopped retrying its wake stream (2026-12-07: a network
+#             blip, every lane's retries 409'd, heal nudged "re-register"
+#             twice — which cannot open a stream — and ran out of budget
+#             while the operator went pane to pane). Operator-granted for
+#             EVERY lane, not squad-bounded like the relaunch: a reconnect
+#             keeps the conversation and the process. Never a strike, so
+#             a still-unwakeable lane falls through to the nudge next pass
+#             (register binds the fresh session), then the old escalation.
 #   nudge     first strike: ask it to re-register
 #   spent     a nudge is due, but this life has had HEAL_MAX_NUDGES already
 #
@@ -178,9 +229,10 @@ has_resume() {
 # the channel. So the operator — the only party who can fix it — is told
 # instead.
 heal_action() {
-  local state="$1" struck="$2" args="$3" idle="$4" nudges="${5:-0}"
+  local state="$1" struck="$2" args="$3" idle="$4" nudges="${5:-0}" reconnects="${6:-0}"
   if [ "$state" = "no-signal" ] && [ "$struck" != 1 ]; then echo daemon; return; fi
   if [ "$idle" != 1 ]; then echo defer; return; fi
+  if [ "$state" = "unwakeable" ] && [ "${reconnects:-0}" -lt 1 ] 2>/dev/null; then echo reconnect; return; fi
   if [ "$struck" = 1 ]; then
     case " $args " in
       *" $RESUME_FLAG "*) echo relaunch ;;
@@ -530,8 +582,10 @@ except Exception:
 #                  fleet ≥ 5): ENVIRONMENTAL. A dead per-session stream cannot
 #                  explain eleven agents losing ⚡ in lockstep, and per-session
 #                  advice on a fleet-wide signal is a wrong-repair with a
-#                  multiplier — ~14 relaunches for a condition that self-clears
-#                  with activity (pm/RA/fo, 2026-08-12 overnight). Missing
+#                  multiplier — ~14 relaunches (pm/RA/fo, 2026-08-12 overnight).
+#                  It does NOT self-clear with activity: 2026-12-07 a blip left
+#                  the client's retries exhausted (the hub 409'd them; fixed
+#                  hub-side) and only `/mcp reconnect hub` reopened it. Missing
 #                  counts fall through to per-seat: an absent instrument is
 #                  not evidence of "environmental".
 #   per-seat       the old advice, kept but made falsifiable: judge by the
@@ -545,12 +599,12 @@ nudge_copy() {  # <state> <hub_restarted:1|0> [fleet_wakeable] [fleet_total]
   if [ "$churn" = 1 ]; then
     printf '%s' "hub: your session shows $state because the hub just restarted (redeploy) — this is expected churn, not a fault on your side. Call register() now to rebind; no relaunch needed, and don't diagnose this as a dead wake-stream."
   elif [ -n "$fw" ] && [ -n "$ft" ] && [ "$ft" -ge 5 ] && [ $((fw * 3)) -le "$ft" ] 2>/dev/null; then
-    printf '%s' "hub: your session shows $state — and so does most of the fleet (only $fw of $ft ⚡): this is ENVIRONMENTAL (idle wake-streams dying fleet-wide), not a fault in your session. Call register() to rebind and carry on; do NOT relaunch — messages queue and surface at your next turn, and the condition self-clears with activity."
+    printf '%s' "hub: your session shows $state — and so does most of the fleet (only $fw of $ft ⚡): this is ENVIRONMENTAL (a network blip dropped wake streams fleet-wide), not a fault in your session. Your tools still work; messages queue and surface at your next turn. Call register() once. If you still lack ⚡ after that, register() cannot fix it — your client stopped retrying its wake stream, and only \`/mcp reconnect hub\` typed in your pane reopens it. That is the operator's keystroke, not yours: do NOT relaunch and don't diagnose it further."
   else
     # No fleet claim here: this branch also serves the counts-absent case,
     # where "the fleet is mostly ⚡" would be an assertion nothing measured.
     # The recurs-condition names the check instead of claiming its result.
-    printf '%s' "hub: your session shows $state. Call register() now to rebind, then judge by the CONSEQUENCE, not the marker: if your Stop-drain surfaces nothing queued, nothing was missed. If this recurs while the rest of the fleet stays ⚡, your wake-stream is dead — re-register won't fix it; a relaunch will (squad restart resumes your conversation) — but only in a QUIET window: relaunching during hub churn re-manufactures the fault."
+    printf '%s' "hub: your session shows $state. Call register() now to rebind, then judge by the CONSEQUENCE, not the marker: if your Stop-drain surfaces nothing queued, nothing was missed. If this recurs while the rest of the fleet stays ⚡, your wake-stream is dead — re-register won't fix it; \`/mcp reconnect hub\` in your pane will, and so will a relaunch (squad restart resumes your conversation) — but only in a QUIET window: relaunching during hub churn re-manufactures the fault."
   fi
 }
 
@@ -766,8 +820,9 @@ relaunch_agent() {
     return 0
   fi
   kill_daemon "$a"
-  # A new life: its nudge budget starts again.
-  rm -f "$HOME/.mcp-hub/heal-nudges-$(safe_name "$a")" 2>/dev/null || true
+  # A new life: its nudge and reconnect budgets start again.
+  rm -f "$HOME/.mcp-hub/heal-nudges-$(safe_name "$a")" \
+        "$HOME/.mcp-hub/heal-reconnects-$(safe_name "$a")" 2>/dev/null || true
   # Launch marker: heal's grace window reads this so nothing judges an agent
   # whose claude hasn't finished booting (there is no process to measure yet,
   # and its status cache still describes the process we just killed).
@@ -835,6 +890,7 @@ launch_agent_cmd() {
   # Arm comms before args are read, so an opted-in agent gains the channels flag
   # on THIS launch rather than the one after it.
   arm_comms "$a"
+  arm_remote "$a"
   if [ $# -ge 2 ]; then
     # One-off override (restart --fresh/--resume): the roster is not the source
     # here, so arm_comms's roster write wouldn't reach this launch. Carry the
@@ -845,6 +901,17 @@ launch_agent_cmd() {
       case "$args" in
         *channels*hub*) ;;   # override already carries comms — leave it alone
         *) args="$(printf '%s %s' "$args" "$COMMS_FLAG" | sed -e 's/^ *//' -e 's/  */ /g')" ;;
+      esac
+    fi
+    # Same carry for remote access, same reason. The cockpit's Restart menu
+    # entries ARE this override path (`restart <a> --resume|--fresh`), so
+    # omitting it here would leave the context-menu restart — the one the
+    # operator actually uses — as the single route that silently drops the flag
+    # it just armed. That is exactly how this went unnoticed once already.
+    if has_remote "$a"; then
+      case "$args" in
+        *--remote-control*) ;;
+        *) args="$(printf '%s %s' "$args" "$REMOTE_FLAG" | sed -e 's/^ *//' -e 's/  */ /g')" ;;
       esac
     fi
   else
@@ -2294,6 +2361,29 @@ arm_comms() {
   tmp="$(mktemp)"
   awk -F'|' -v a="$a" -v n="$new" 'BEGIN{OFS="|"} $1==a{$4=n} {print}' "$CONF" > "$tmp" && mv "$tmp" "$CONF"
   echo "$a: hub-opted-in but had no comms flag — armed for this launch"
+}
+
+# ARM REMOTE ACCESS AT LAUNCH. Same shape and same reason as arm_comms above:
+# --remote-control is a LAUNCH flag, so there is no way to add it to a running
+# session, and leaving it hand-written per row is why 22 of 43 non-container
+# rows lacked it while the operator believed every lane was reachable remotely
+# (measured 2026-11-24, found via sam-dev-vm-1).
+#
+# Arms only the row being launched, never the fleet: a lane gains the flag when
+# IT is next restarted, and a lane nobody restarts is untouched. That is a
+# property of being called from launch_agent_cmd, and it is what makes this safe
+# to do automatically — the operator's own restart is the consent, one lane at a
+# time, rather than one edit re-opening every session on the box.
+arm_remote() {
+  local a="$1" cur new tmp
+  container_of "$a" >/dev/null && return 0
+  has_remote "$a" && return 0
+  remote_excluded "$a" && return 0
+  cur="$(field "$a" 4)"
+  new="$(printf '%s %s' "$cur" "$REMOTE_FLAG" | sed -e 's/^ *//' -e 's/  */ /g')"
+  tmp="$(mktemp)"
+  awk -F'|' -v a="$a" -v n="$new" 'BEGIN{OFS="|"} $1==a{$4=n} {print}' "$CONF" > "$tmp" && mv "$tmp" "$CONF"
+  echo "$a: had no remote-control flag — armed for this launch"
 }
 
 # Migrate a legacy roster line: same worktree enrolled under a different
@@ -3985,12 +4075,13 @@ case "${1:-help}" in
               sf="$(status_file "$a")"
               flag="$HOME/.mcp-hub/heal-flag-$(safe_name "$a")"
               ncnt="$HOME/.mcp-hub/heal-nudges-$(safe_name "$a")"
+              rcnt="$HOME/.mcp-hub/heal-reconnects-$(safe_name "$a")"
               state=""
               if [ -z "$(find "$sf" -mmin -3 2>/dev/null)" ]; then state="no-signal"
               elif grep -q '"online"[[:space:]]*:[[:space:]]*false' "$sf" 2>/dev/null; then state="offline"
               elif grep -q '"wakeable"[[:space:]]*:[[:space:]]*false' "$sf" 2>/dev/null; then state="unwakeable"
               fi
-              if [ -z "$state" ]; then rm -f "$flag" "$ncnt"; continue; fi   # healthy — clear strikes and the budget
+              if [ -z "$state" ]; then rm -f "$flag" "$ncnt" "$rcnt"; continue; fi   # healthy — clear strikes and the budgets
               args="$(field "$a" 4)"
               # Every intervention below TOUCHES THE PANE, so none may run
               # unless the agent is idle:
@@ -4006,7 +4097,9 @@ case "${1:-help}" in
               idle=0; if [ "$st" = "idle" ]; then idle=1; fi
               nudges="$(tr -d '[:space:]' 2>/dev/null < "$ncnt" || true)"
               case "$nudges" in ''|*[!0-9]*) nudges=0 ;; esac
-              case "$(heal_action "$state" "$struck" "$args" "$idle" "$nudges")" in
+              reconnects="$(tr -d '[:space:]' 2>/dev/null < "$rcnt" || true)"
+              case "$reconnects" in ''|*[!0-9]*) reconnects=0 ;; esac
+              case "$(heal_action "$state" "$struck" "$args" "$idle" "$nudges" "$reconnects")" in
               daemon)
                 # first strike: revive the daemon quietly — no agent turn spent.
                 # If the binding is also gone, the revived daemon writes an
@@ -4052,6 +4145,22 @@ case "${1:-help}" in
                 # repeating it costs the lane a turn each time. Say so once a
                 # pass, type nothing; a relaunch or a recovery resets it.
                 echo "!! $a: STILL $state after $nudges nudge(s) this life — nudge budget spent (HEAL_MAX_NUDGES=$HEAL_MAX_NUDGES); typing nothing more. The cure is a relaunch (heal escalates on a strike) or the transport itself." >&2
+                ;;
+              reconnect)
+                # A slash command cannot go to the lane inbox, so a person in
+                # the pane means it waits for a pass when nobody is typing
+                # (2026-09-22: keystrokes landing in his text is the one thing
+                # the operator has said he will not have). Not counted, no
+                # strike: nothing was attempted.
+                if pane_in_use "$a"; then
+                  echo "$a: unwakeable, pane in use ($IN_USE_BY) — /mcp reconnect waits for a quiet pass"
+                else
+                  echo "$a: unwakeable on hub — typing /mcp reconnect hub (reopens its wake stream; conversation kept)"
+                  ledger_note "$a" reconnect squad "/mcp reconnect hub"
+                  type_line "$a" "/mcp reconnect hub" \
+                    || echo "!! $a: reconnect send-keys failed/timed out (pane wedged?) — skipping" >&2
+                  printf '%s\n' "$(( reconnects + 1 ))" > "$rcnt" 2>/dev/null || true
+                fi
                 ;;
               nudge)
                 echo "$a: $state on hub — nudging re-register"
@@ -6001,6 +6110,12 @@ roster: $CONF   (agent | worktree | gh_config_dir | claude_args | class)
 hub opt-in list: ~/.mcp-hub/config.json — maintained by add/rm, never edit by hand.
   An opted-in agent is armed with the channels flag automatically at launch; see
   'comms' to override per agent.
+remote access: --remote-control is armed automatically at launch too, for EVERY
+  non-container row — Remote Control is a property of the terminal session, not
+  of hub membership, so unlike comms it is NOT gated on the hub opt-in list. A
+  lane gains it when IT is next restarted; a lane nobody restarts is untouched.
+  To keep a lane OFF remote access, add it to "remote_exclude" in
+  ~/.mcp-hub/config.json: { "remote_exclude": ["grandpa-dev-vm-1"] }
 EOF
   ;;
 esac
