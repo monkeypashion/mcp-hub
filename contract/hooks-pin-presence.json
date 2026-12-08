@@ -113,7 +113,8 @@
     {
       "path": "tests/test_cli.py",
       "blob": "9801477dcd0eed81c85e7dfd784ea97476b102ff",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     },
     {
       "path": "tests/test_cli_capsules.py",

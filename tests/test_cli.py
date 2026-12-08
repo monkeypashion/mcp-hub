@@ -1566,3 +1566,58 @@ def test_card_beats_decided_when_both_present():
     turn = "**DECIDED:** yes\n\n**DECISION**\n**ASK:** next thing\n"
     assert _extract_decision_card(turn)
     assert _extract_decided(turn) == ""
+
+
+# ---- session-rewake after a compaction (vortex 51703/51880, 2026-12-07) ------
+
+def _rewake(tmp_path, monkeypatch, source, snapshot):
+    import io
+    import time as _t
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("MCP_HUB_STATE_DIR", str(state))
+    if snapshot is not None:
+        snap = dict(snapshot)
+        snap["ts"] = _t.time() + snap.pop("ts_offset", 0)
+        (state / "status-vortex-dev-vm-1.json").write_text(json.dumps(snap))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": source,
+         "session_id": "s1"})))
+    rc = session_rewake_command(argparse.Namespace(name="vortex-dev-vm-1", project="p"))
+    log = (state / "session-rewake.log").read_text().splitlines()
+    return rc, [json.loads(x) for x in log]
+
+
+BOUND = {"online": True, "wakeable": True}
+
+
+def test_rewake_after_compact_is_silent_when_the_lane_is_still_bound(tmp_path, monkeypatch, capsys):
+    rc, log = _rewake(tmp_path, monkeypatch, "compact", BOUND)
+    assert rc == 0
+    assert capsys.readouterr().err == ""
+    assert log[-1]["fired"] is False and log[-1]["source"] == "compact"
+
+
+@pytest.mark.parametrize("snapshot", [
+    None,                                              # no snapshot
+    {"online": True, "wakeable": False},               # REBIND: register may be needed
+    {"online": False, "wakeable": False},
+    {"online": True, "wakeable": True, "ts_offset": -600},  # nobody writing it
+])
+def test_rewake_after_compact_still_fires_unless_freshly_bound(
+    tmp_path, monkeypatch, capsys, snapshot,
+):
+    rc, log = _rewake(tmp_path, monkeypatch, "compact", snapshot)
+    assert rc == 2
+    assert "Hub auto-register" in capsys.readouterr().err
+    assert log[-1]["fired"] is True
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", ""])
+def test_rewake_on_a_new_process_fires_even_with_a_bound_snapshot(
+    tmp_path, monkeypatch, capsys, source,
+):
+    """The snapshot there describes the PREVIOUS process's binding."""
+    rc, _ = _rewake(tmp_path, monkeypatch, source, BOUND)
+    assert rc == 2

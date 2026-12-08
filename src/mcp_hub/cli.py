@@ -6012,6 +6012,43 @@ def agent_key_command(args: argparse.Namespace) -> int:
     return 0
 
 
+# How old a status snapshot may be and still count as "bound now". The
+# daemon refreshes it every STATUS_REFRESH_SECONDS; three missed refreshes
+# means nobody is writing it, and an unwritten instrument is not a reading.
+REWAKE_STATUS_MAX_AGE_SECONDS = 180
+
+
+def _status_says_bound(agent_name: str) -> bool:
+    """True only for a FRESH snapshot showing this agent online AND ⚡.
+    Missing, unreadable, stale or not wakeable → False (fire the rewake)."""
+    try:
+        snap = json.loads(_status_cache_path(agent_name).read_text(encoding="utf-8"))
+        age = time.time() - float(snap.get("ts") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return (
+        0 <= age <= REWAKE_STATUS_MAX_AGE_SECONDS
+        and snap.get("online") is True
+        and snap.get("wakeable") is True
+    )
+
+
+def _rewake_log(agent_name: str, source: str, session_id: Any, *, fired: bool) -> None:
+    """One line per invocation, so "re-fires on every Stop" can be told
+    apart from "fired once and Claude Code re-delivered it". Best effort."""
+    try:
+        path = _state_dir() / "session-rewake.log"
+        if path.exists() and path.stat().st_size > 256 * 1024:
+            path.replace(path.with_suffix(".log.1"))
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": round(time.time(), 3), "agent": agent_name, "source": source,
+                "session": session_id, "fired": fired, "pid": os.getpid(),
+            }) + "\n")
+    except OSError:
+        pass
+
+
 def session_rewake_command(args: argparse.Namespace) -> int:
     """Companion to `session-start`: writes the register instruction to
     stderr and exits with code 2 to trigger Claude Code's asyncRewake
@@ -6032,6 +6069,19 @@ def session_rewake_command(args: argparse.Namespace) -> int:
     name, project = _resolve_agent_identity(args, payload)
     if name is None:
         return 0  # no marker → exit 0, no wake
+
+    source = str(payload.get("source") or "")
+    bound = source == "compact" and _status_says_bound(name)
+    _rewake_log(name, source, payload.get("session_id"), fired=not bound)
+    if bound:
+        # A compaction keeps the MCP connection, so the binding it had is
+        # still the binding it has. Exit 2 here costs a whole turn to say
+        # "register" to a lane already ⚡ — and Claude Code re-delivered that
+        # SessionStart:compact rewake as "Stop hook feedback" after most of
+        # vortex-dev-vm-1's turns (2026-12-07: ~60 extra register calls in
+        # ~9h, vortex 51703/51880). Startup/resume still fire: there the
+        # snapshot describes the PREVIOUS process's binding.
+        return 0
 
     project_str = f', project="{project}"' if project else ""
     # Same derivation as session-start — see the note there.
