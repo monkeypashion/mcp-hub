@@ -251,9 +251,15 @@ async def run(
     socket_path: str | os.PathLike[str],
     sleep: Callable[[], Awaitable[Any]] = _default_sleep,
     clock: Callable[[], float] = time.time,
+    standby: bool = False,
+    transcript: pathlib.Path | None = None,
 ) -> int:
     """Poll until the session's socket goes; return 0 then. `clock` gives
-    epoch seconds: row times and the alive timing come from it."""
+    epoch seconds: row times and the alive timing come from it. `standby`: a
+    blank background session, not rung until it has been used — ringing it
+    would make it register as the lane (reliable-ai 53174). Used = seen in a
+    turn, or its `transcript` exists: a first turn taken while the hub was
+    unreachable is never seen, and must not leave a real chat unrung."""
     import anyio
 
     from mcp_hub import cli
@@ -300,7 +306,10 @@ async def run(
                     if status is None:
                         note("%s; ringing nothing", why)
                     elif status not in IDLE_STATUSES:
+                        standby = False     # someone is using it
                         note("status %s; waiting", status)
+                    elif standby and not (transcript and transcript.exists()):
+                        note("blank standby session; ringing nothing until it is used")
                     elif _in_focus(lane):
                         note("in focus; not ringing")
                     else:
@@ -488,7 +497,9 @@ def command(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {}
     if args.from_session_start and not args.name:
         payload = cli._read_hook_stdin()   # read once
-    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        payload = {}
+    cwd = payload.get("cwd")
     if not cwd:
         cwd = os.getcwd()
     lane, _project = cli._resolve_agent_identity(args, {"cwd": cwd})
@@ -519,10 +530,13 @@ def command(args: argparse.Namespace) -> int:
     # --from-session-start: nothing at all unless this lane opted in.
     if not lane or not opted_in(lane):
         return 0
-    return _run_attached(lane, cli._ephemeral_hub_url(args.hub_url))
+    return _run_attached(lane, cli._ephemeral_hub_url(args.hub_url),
+                         standby=cli._is_standby_start(payload),
+                         transcript=payload.get("transcript_path"))
 
 
-def _run_attached(lane: str, hub_url: str) -> int:
+def _run_attached(lane: str, hub_url: str, *, standby: bool = False,
+                  transcript: str | None = None) -> int:
     handler: logging.Handler | None = None
     old_level = logger.level
     try:
@@ -552,7 +566,8 @@ def _run_attached(lane: str, hub_url: str) -> int:
             return asyncio.run(run(
                 lane, hub_url=hub_url,
                 session_file=claude_sessions_dir() / f"{pid}.json",
-                socket_path=sock))
+                socket_path=sock, standby=standby,
+                transcript=pathlib.Path(transcript) if transcript else None))
         finally:
             _release_pidfile(pidfile)
     except Exception as exc:  # noqa: BLE001 - a hook helper never fails its hook

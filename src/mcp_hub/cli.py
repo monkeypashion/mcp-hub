@@ -6044,9 +6044,25 @@ def _rewake_log(agent_name: str, source: str, session_id: Any, *, fired: bool) -
             fh.write(json.dumps({
                 "ts": round(time.time(), 3), "agent": agent_name, "source": source,
                 "session": session_id, "fired": fired, "pid": os.getpid(),
+                "background": bool(os.environ.get("CLAUDE_JOB_DIR")),
             }) + "\n")
     except OSError:
         pass
+
+
+def _is_standby_start(payload: dict[str, Any]) -> bool:
+    """True for a blank background session. Backgrounding a chat also starts
+    one of these in the same folder; if anything gives it a turn it registers
+    as the lane and takes the binding from the real session (reliable-ai
+    53174, 2026-12-10: 3 of 3). The real one arrives as source=fork, and a
+    terminal start has no CLAUDE_JOB_DIR. The job dir is named for its own
+    session (jobs/<first 8 of the id>); requiring that match means a terminal
+    session that INHERITED the variable from a background one still counts as
+    real. Anything unrecognised is real: a duplicate beats a deaf lane."""
+    job = pathlib.PurePath(os.environ.get("CLAUDE_JOB_DIR") or "").name
+    session_id = str(payload.get("session_id") or "")
+    return (payload.get("source") == "startup"
+            and len(job) >= 8 and session_id.startswith(job))
 
 
 def session_rewake_command(args: argparse.Namespace) -> int:
@@ -6072,7 +6088,12 @@ def session_rewake_command(args: argparse.Namespace) -> int:
 
     source = str(payload.get("source") or "")
     bound = source == "compact" and _status_says_bound(name)
-    _rewake_log(name, source, payload.get("session_id"), fired=not bound)
+    # `session-start` still tells a standby to register if it is ever used.
+    standby = _is_standby_start(payload)
+    _rewake_log(name, source, payload.get("session_id"),
+                fired=not (bound or standby))
+    if standby:
+        return 0
     if bound:
         # A compaction keeps the MCP connection, so the binding it had is
         # still the binding it has. Exit 2 here costs a whole turn to say

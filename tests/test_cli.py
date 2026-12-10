@@ -1570,10 +1570,14 @@ def test_card_beats_decided_when_both_present():
 
 # ---- session-rewake after a compaction (vortex 51703/51880, 2026-12-07) ------
 
-def _rewake(tmp_path, monkeypatch, source, snapshot):
+def _rewake(tmp_path, monkeypatch, source, snapshot, job_dir=None):
     import io
     import time as _t
 
+    if job_dir is None:
+        monkeypatch.delenv("CLAUDE_JOB_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_JOB_DIR", job_dir)
     state = tmp_path / "state"
     state.mkdir()
     monkeypatch.setenv("MCP_HUB_STATE_DIR", str(state))
@@ -1583,7 +1587,7 @@ def _rewake(tmp_path, monkeypatch, source, snapshot):
         (state / "status-vortex-dev-vm-1.json").write_text(json.dumps(snap))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
         {"cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": source,
-         "session_id": "s1"})))
+         "session_id": "67c1acb7-5740-4262-8cb2-184594b127d2"})))
     rc = session_rewake_command(argparse.Namespace(name="vortex-dev-vm-1", project="p"))
     log = (state / "session-rewake.log").read_text().splitlines()
     return rc, [json.loads(x) for x in log]
@@ -1621,3 +1625,26 @@ def test_rewake_on_a_new_process_fires_even_with_a_bound_snapshot(
     """The snapshot there describes the PREVIOUS process's binding."""
     rc, _ = _rewake(tmp_path, monkeypatch, source, BOUND)
     assert rc == 2
+
+
+# ---- blank standby sessions (reliable-ai 53174, 2026-12-10) ------------------
+
+@pytest.mark.parametrize("snapshot", [None, BOUND])
+def test_rewake_never_wakes_a_blank_standby_session(
+    tmp_path, monkeypatch, capsys, snapshot,
+):
+    rc, log = _rewake(tmp_path, monkeypatch, "startup", snapshot, job_dir="/j/67c1acb7")
+    assert rc == 0
+    assert capsys.readouterr().err == ""
+    assert log[-1]["fired"] is False and log[-1]["background"] is True
+
+
+@pytest.mark.parametrize("source,job_dir", [
+    ("fork", "/j/67c1acb7"), ("resume", "/j/67c1acb7"), ("clear", "/j/67c1acb7"),
+    ("startup", "/j/cfde29d1"),    # inherited from another, background, session
+    ("startup", "/"), ("startup", ""),
+])
+def test_rewake_still_wakes_every_real_session(tmp_path, monkeypatch, source, job_dir):
+    rc, log = _rewake(tmp_path, monkeypatch, source, BOUND, job_dir=job_dir)
+    assert rc == 2
+    assert log[-1]["fired"] is True
