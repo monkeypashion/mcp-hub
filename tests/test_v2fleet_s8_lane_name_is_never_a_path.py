@@ -42,6 +42,9 @@ def home(tmp_path: Path, monkeypatch) -> Path:
     # them, so without them an escape would fail for the wrong reason.
     for d in ("hold-boundary", "hold-notice", "hold-deferred"):
         (h / ".mcp-hub" / d).mkdir(parents=True)
+        # A plain-start name ("a/../..") resolves through a plain folder,
+        # so a check anchored only at the START is tested too (seal M24).
+        (h / ".mcp-hub" / d / "a").mkdir()
     (h / ".claude" / "settings.json").write_text('{"sentinel": 1}')
     (h / "x.json").write_text('{"sentinel": 2}')
     monkeypatch.setenv("HOME", str(h))
@@ -105,6 +108,27 @@ def test_p2_hold_writers_write_nothing_outside(home):
     assert _files_outside_state(home) == before
     assert hold.boundary_reached_at("../../stamped") is None
     assert hold.held_entry("../../x") is None
+
+
+# Plain at the start, bad after it: only a WHOLE-name check refuses these
+# (a check anchored at the start alone passes them: seal M24).
+MID = "a/../../.."
+
+
+@pytest.mark.parametrize("clear", ["clear_boundary", "clear_notice_marker"])
+@pytest.mark.parametrize("name", [MID + "/.claude/settings", MID + "/x"])
+def test_p2_a_name_bad_after_a_plain_start_deletes_nothing(home, clear, name):
+    getattr(hold, clear)(name)
+    _sentinels_intact(home)
+
+
+def test_p2_a_name_bad_after_a_plain_start_writes_nothing(home):
+    before = _files_outside_state(home)
+    hold.stamp_boundary(MID + "/stamped")
+    hold.mark_notice_delivered(MID + "/noticed", {"until": 9e9})
+    hold.record_deferral(MID + "/deferred", until=9e9, owner="o")
+    assert _files_outside_state(home) == before
+    assert hold.held_entry(MID + "/x") is None
 
 
 # =============================================================================
