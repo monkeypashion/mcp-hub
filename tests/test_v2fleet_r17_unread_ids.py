@@ -223,12 +223,17 @@ def _delta(after: dict, before: dict) -> dict:
             for k in set(after) | set(before) if after.get(k, 0) != before.get(k, 0)}
 
 
-async def _d2(server, db, ctx_factory, *, expect_key_rows: bool):
+async def _d2(server, db, ctx_factory, *, expect_key_rows: bool,
+              refused: bool = False):
     rows = _conn(db).execute(
         "SELECT COUNT(*) FROM messages WHERE to_agent='x' AND read=0").fetchone()[0]
     before, keys0 = _snapshot(server, db), _key_counts(db)
     raw = await _unread(server, "x", ctx_factory())
-    assert _parsed(raw) and _parsed(raw).get("count") == rows, raw
+    if refused:
+        assert raw.startswith("REFUSED"), raw
+        assert "present this name's key" in raw, raw
+    else:
+        assert _parsed(raw) and _parsed(raw).get("count") == rows, raw
     assert _snapshot(server, db) == before, "unread_ids changed a row or the registry"
     keys1 = _key_counts(db)
     await _call(server, "get_history", {"agent_or_channel": "x"}, ctx_factory())
@@ -253,8 +258,11 @@ async def test_d2_a_keyed_name_changes_only_the_gates_own_count(server, db):
     key = KEY_RE.search(out).group(1)
     await _call(server, "register", {"name": "x", "project": "p", "squads": "sq"},
                 _Ctx(_Sess("claude-code"), {KEY_HEADER: key}))
-    # Observe: a caller with no key is let through and counted as would-refuse.
-    await _d2(server, db, _Ctx, expect_key_rows=True)
+    # Amended in v2-fleet step 8 (F62): a keyed name's inbox is read only by
+    # its session, its key or the verified operator, in observe too. A caller
+    # with no key is refused, still changes nothing, and is counted exactly as
+    # get_history counts it.
+    await _d2(server, db, _Ctx, expect_key_rows=True, refused=True)
 
 
 # =============================================================================

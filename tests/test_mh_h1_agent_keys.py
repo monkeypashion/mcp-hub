@@ -264,7 +264,11 @@ async def test_an_unbound_key_holder_speaks_verified(server, db):
 async def test_observe_mode_records_the_would_be_refusal(server):
     await _keyed(server, "alice")
     await _setup_dm(server)
-    await _call(server, "get_messages", {"agent_name": "alice", "bind": False},
+    # Amended in v2-fleet step 8 (F62): a keyless READ of a keyed name is now
+    # refused in observe too, so the would-be refusal is probed with SPEECH,
+    # which observe still lets through and records.
+    await _call(server, "send",
+                {"from_agent": "alice", "to": "bob", "message": "probe"},
                 _Ctx())
     status = await _call(server, "hub_status", {})
     m = re.search(r"Agent keys: mode=observe.*would-refuse (\d+)", status)
@@ -333,15 +337,26 @@ async def test_guard_no_mode_but_enforce_ever_refuses(server, db, monkeypatch,
         monkeypatch.delenv(MODE_ENV, raising=False)
     await _setup_dm(server, body="readable")
     stranger = _Ctx(_Sess("claude-code"))
+    # Amended in v2-fleet step 8 (F62, F64): with keys ON (observe), a keyed
+    # name's inbox and live seat follow one rule whatever the mode: a caller
+    # with no proof is refused the read and the takeover. SPEECH stays under
+    # the enforce switch, so observe still lets the keyless send through.
+    keys_on = mode == "observe"
     out = await _call(server, "get_messages",
                       {"agent_name": "alice", "bind": False}, _Ctx())
-    assert "readable" in out, out
+    if keys_on:
+        assert out.startswith("REFUSED") and "readable" not in out, out
+    else:
+        assert "readable" in out, out
     out = await _call(server, "send",
                       {"from_agent": "alice", "to": "bob", "message": "x"}, _Ctx())
     assert not out.startswith("REFUSED"), out
     out = await _call(server, "register", {"name": "alice", "project": "p"},
                       stranger)
-    assert out.startswith("Registered"), out
+    if keys_on:
+        assert out.startswith("REFUSED"), out
+    else:
+        assert out.startswith("Registered"), out
 
 
 async def test_guard_an_unkeyed_legacy_agent_works_under_enforce(
@@ -368,6 +383,19 @@ async def test_guard_a_claimed_but_unarmed_name_is_not_locked_out(
                 _Ctx(sess))
     await _claim(server, "alice")
     await _setup_dm(server, body="still mine")
+    # Amended in v2-fleet step 8 (F64): a restart is a restart only once the
+    # old session is gone. With no session manager every session reads as
+    # push-deliverable, so the old one is made undeliverable here, as it is
+    # when its client exits; a live seat is never taken without the key.
+
+    class _OtherTransport:
+        _write_stream = object()
+        _request_streams: dict = {}
+
+    class _FakeManager:
+        _server_instances = {"some-other-session": _OtherTransport()}
+
+    server._session_manager = _FakeManager()
     after_restart = _Sess("claude-code")
     out = await _call(server, "register", {"name": "alice", "project": "p"},
                       _Ctx(after_restart))
