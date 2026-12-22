@@ -6977,12 +6977,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
     @mcp.tool()
     def claim_agent_key(name: str, ctx: Context | None = None) -> str:
         """CLI ONLY (`mcp-hub agent-key ensure`); never call this from a
-        session. Mint this agent name's key, once (MH-H1).
+        session. Record this agent name's key, once (MH-H1).
 
         The first claim for a name wins (trust on first use); the hub keeps
-        only the sha256 and returns the key exactly once. A second claim is
-        refused and recorded as a claim conflict, which is how a squatted
-        name surfaces before enforcement is switched on.
+        only the sha256. The caller sends the key it has already saved, in
+        its key header, and the same key again is the same answer, so a lost
+        answer costs nothing. A caller that sends none is minted one, shown
+        exactly once. Any other second claim is refused and recorded as a
+        claim conflict, which is how a squatted name surfaces before
+        enforcement is switched on.
         """
         if ctx is not None and is_interactive_client(ctx.session):
             return (
@@ -7003,12 +7006,28 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 f"REFUSED: '{name}' is an operator name; its authority is the "
                 f"operator token ({OPERATOR_TOKEN_ENV}), not an agent key."
             )
+        offered = _presented_header(ctx, AGENT_KEY_HEADER)
+        if offered and not re.fullmatch(r"[0-9a-f]{64}", offered):
+            return (
+                "REFUSED: the key sent with this claim is not 64 lowercase "
+                "hex characters. Nothing was stored."
+            )
+        key = offered or secrets.token_hex(32)
+        key_hash = _agent_key_hash(key)
+        accepted = (
+            f"AGENT-KEY-HELD: {key_hash}\n"
+            f"The hub holds the key you sent for '{name}' (its sha256 is "
+            f"above). Present it as {AGENT_KEY_HEADER}."
+        )
         conn = _get_db(db_path)
         req = _http_request(ctx) if ctx is not None else None
         peer = str(getattr(getattr(req, "client", None), "host", "") or "")
-        if conn.execute(
-            "SELECT 1 FROM agent_keys WHERE name = ?", (name,)
-        ).fetchone():
+        held = conn.execute(
+            "SELECT key_hash FROM agent_keys WHERE name = ?", (name,)
+        ).fetchone()
+        if held and offered and secrets.compare_digest(held[0], key_hash):
+            return accepted   # the first answer was lost; nothing changes
+        if held:
             _note_key_event(conn, name, "claim", "claim-conflict",
                             f"second claim from {peer or 'local'}")
             return (
@@ -7018,18 +7037,26 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 "never claimed it, the name was claimed by someone else: tell "
                 "the operator."
             )
+        if offered and conn.execute(
+            "SELECT 1 FROM agent_keys WHERE key_hash = ?", (key_hash,)
+        ).fetchone():
+            return (
+                f"REFUSED: the key sent for '{name}' is already another "
+                "name's. One key, one name. Nothing was stored."
+            )
         existed = conn.execute(
             "SELECT 1 FROM agents WHERE name = ?", (name,)
         ).fetchone() is not None
-        key = secrets.token_hex(32)
         conn.execute(
             "INSERT INTO agent_keys (name, key_hash, created, name_existed,"
             " claim_peer) VALUES (?, ?, ?, ?, ?)",
-            (name, _agent_key_hash(key), time.time(), int(existed), peer),
+            (name, key_hash, time.time(), int(existed), peer),
         )
         conn.commit()
         logger.info("agent-key claimed: %s (existed=%s, peer=%s)",
                     name, existed, peer or "local")
+        if offered:
+            return accepted
         return (
             f"AGENT-KEY: {key}\n"
             f"Minted for '{name}'. Shown once and never again: persist it "
