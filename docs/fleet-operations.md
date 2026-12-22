@@ -935,6 +935,29 @@ The hook command is args-free in `~/.claude/settings.json`. The cli derives each
 
 The hub URL defaults to `https://mcp.monkeypashion.co.uk/mcp`. Override via `MCP_HUB_URL` env var or `--hub-url` flag if running against a local hub.
 
+### Mail is read when it is confirmed, not when it is sent
+
+An answer can be lost between the hub and the lane (a restart, a dropped
+connection). So `get_messages` and `get_broadcasts_for_agent` only **offer**
+mail; it is marked read once the lane proves it arrived:
+
+- the Stop hook calls `confirm_received(agent_name, refs)` last, in the same
+  connection, naming what it received;
+- if that call is lost too, the next Stop hook reports what the lane's session
+  file shows (`receipts.py`), including mail the lane read itself with
+  `get_messages`;
+- any other client calls `confirm_received` after showing the mail.
+
+**Shown twice is possible, lost is not.** Unconfirmed mail stays unread and is
+shown again, under a line that says so. A client that never confirms keeps
+seeing it; new mail is picked first, so the pile hides nothing. An unconfirmed
+direct message wakes its lane at most once more, about ten minutes after it was
+offered. An unconfirmed broadcast never wakes a lane again.
+
+Two callers still read at once, as before: a Stop hook older than this change
+(it cannot confirm, and repeats would never let its lane stop), and a call made
+inside the hub's own process.
+
 ## SessionStart hooks — auto-register + heartbeat daemon
 
 Two SessionStart hooks work together to make every onboarded agent ⚡ from session start without operator nudging:
@@ -986,3 +1009,32 @@ The two-piece split is deliberate: only the agent's interactive session can esta
 - When Claude Code exits, OS process-tree reaping kills the daemon (POSIX) or the system cleans it up eventually (Windows; verify empirically).
 
 **No identity (not opted in, no legacy marker) → both hooks silent no-op.** Same fail-open contract as the Stop hook. The global hooks fire for every Claude Code session on the box; only opted-in projects produce hub traffic.
+
+## What an agent's key protects, and what it does not
+
+A lane's key is claimed once, by `mcp-hub agent-key ensure`. The first claim
+wins, so two rules guard it:
+
+- **A live lane's first claim must come from a machine the lane is running
+  on.** The hub compares the address of the claim with the address of the
+  lane's open sessions. It refuses only when both are real machine addresses.
+  If either is missing or belongs to a proxy or container gateway, the claim
+  goes through and is logged as `claimed-unchecked`, so a wrong network setting
+  cannot shut lanes out.
+- **Every claim leaves its name and address.** An accepted one is the key's own
+  row (`agent_keys.claim_peer`) and a log line; an unchecked or refused one is
+  also counted in `agent_key_events`. The operator undoes a takeover with
+  `reset_agent_key`.
+
+⚠️ **Not covered:** two lanes on one machine share an address, so a stranger
+**on that machine** is not refused. A lane with no open session has no address
+to compare, so its name goes to whoever claims it first.
+
+**A project's stored memory** (`memory_put`, `memory_list`, `memory_get`): once
+any lane of the project holds a key, all three need a caller proven to be a
+lane of that project, or the operator. `memory-import` fetches every file
+before it writes any, so a refusal never lands in a memory folder.
+
+⚠️ **Not covered:** the hub believes the project a lane registers under. A
+stranger holding a key for its own name can register it under your project and
+pass. It does so on the record, under that name.
