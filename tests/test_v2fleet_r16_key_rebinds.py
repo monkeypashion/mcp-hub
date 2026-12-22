@@ -419,15 +419,22 @@ async def test_3b_a_bad_key_is_logged_once_per_transport_never_the_key(
 # ---------------------------------------------------------------------------
 
 
-async def test_4_guard_agent_param_binds_as_today_with_any_key(db, keyed):
-    alice_key, _ = keyed
+# Amended for roadmap item 7: `keyed` arms both lanes, and an ARMED name's
+# empty seat now goes only to its own key. Alice's key on ?agent=bob used to
+# bind bob; it no longer does. A never-armed name still binds with any key.
+@pytest.mark.parametrize("bob_armed", [False, True],
+                         ids=["bob-never-armed", "bob-armed"])
+async def test_4_guard_agent_param_binds_as_today_with_any_key(db, bob_armed):
+    before = _Hub(db)
+    alice_key = await _lane(before.server, "alice")
+    await _lane(before.server, "bob", arm=bob_armed)
     h = _deploy(db)
     s_bob, s_alice = _Sess("claude-code"), _Sess("claude-code")
     sid_bob, sid_alice = h.connect(s_bob), h.connect(s_alice)
     await h.request(sid_bob, key=alice_key, agent="bob", n=3)
     await h.request(sid_alice, key=alice_key, agent="alice", n=3)
     await h.sweep()
-    assert h.registry.get("bob") is s_bob
+    assert h.registry.get("bob") is (None if bob_armed else s_bob)
     assert h.registry.get("alice") is s_alice
     assert _events(db, "mismatch") == [] or all(
         e[0] == "bob" for e in _events(db, "mismatch"))
@@ -441,7 +448,7 @@ async def test_4_a_mismatched_key_is_recorded_under_the_named_agent(db, keyed):
     await h.request(sid_bob, key=alice_key, agent="bob", n=5)
     await h.request(sid_alice, key=alice_key, agent="alice", n=5)
     await h.sweep()
-    assert h.registry.get("bob") is s_bob
+    assert h.registry.get("bob") is None  # item 7: bob is armed
     assert _events(db, "mismatch") == [("bob", "url-rebind", "mismatch", 1)], (
         _events(db))
 
