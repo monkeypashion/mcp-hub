@@ -81,6 +81,11 @@ def record(db) -> list[tuple]:
     return rows(db, "SELECT name, verdict, detail FROM agent_key_events WHERE action = 'claim'")
 
 
+def claimed_from(db) -> list[tuple]:
+    """The lasting record of an accepted claim is the key's own row."""
+    return rows(db, "SELECT name, claim_peer FROM agent_keys")
+
+
 def keyed(db) -> bool:
     return rows(db, "SELECT COUNT(*) FROM agent_keys") == [(1,)]
 
@@ -122,11 +127,13 @@ async def test_a_seat_bound_by_the_address_sweep_has_an_address_too(db):
     assert took(await call(h.server, "claim_agent_key", {"name": LANE}, host=SWEPT_FROM))
 
 
-def test_the_same_machine_claims_and_the_record_names_it(server, db):
+def test_the_same_machine_claims_and_the_record_names_it(server, db, caplog):
     seat(server)
-    assert took(claim(server, HOME))
-    [(name, verdict, detail)] = record(db)
-    assert (name, verdict) == (LANE, "claimed") and HOME in detail
+    with caplog.at_level(logging.INFO, logger="mcp_hub.server"):
+        assert took(claim(server, HOME))
+    assert claimed_from(db) == [(LANE, HOME)] and record(db) == []
+    assert any("claimed" in r.getMessage() and LANE in r.getMessage()
+               and HOME in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("home, away", [
@@ -136,7 +143,7 @@ def test_the_same_machine_claims_and_the_record_names_it(server, db):
 def test_addresses_that_cannot_be_compared_let_the_claim_through_and_says_so(
         server, db, home, away, caplog):
     seat(server, home)
-    with caplog.at_level(logging.INFO, logger="mcp-hub"):
+    with caplog.at_level(logging.INFO, logger="mcp_hub.server"):
         assert took(claim(server, away))
     [(name, verdict, detail)] = record(db)
     assert (name, verdict) == (LANE, "claimed-unchecked")
@@ -149,7 +156,7 @@ def test_a_name_with_no_live_session_is_claimed_as_before(server, db):
     seat(server)
     server._hub_registry.unbind_name(LANE)
     assert took(claim(server, AWAY))
-    assert AWAY in record(db)[0][2]
+    assert claimed_from(db) == [(LANE, AWAY)]
 
 
 def test_the_operator_may_claim_from_anywhere(server):
@@ -162,7 +169,7 @@ def test_a_lost_answer_asked_again_is_not_a_second_claim(server, db):
     key = secrets.token_hex(32)
     for _ in range(2):
         assert took(claim(server, HOME, **{KEY_HEADER: key}))
-    assert len(record(db)) == 1
+    assert claimed_from(db) == [(LANE, HOME)] and record(db) == []
 
 
 def test_a_name_live_on_two_machines_is_claimed_from_either(server, db):

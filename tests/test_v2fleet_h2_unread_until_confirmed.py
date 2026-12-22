@@ -436,3 +436,33 @@ def test_an_unconfirmed_answer_does_not_say_it_was_marked_read(server):
         said = read_direct(server, tool, compact=True, confirms=True)
         assert "marked read" not in said and "cursor is advanced" not in said
         assert "get_history(" in said
+
+
+def test_a_lanes_own_broadcast_does_not_hide_one_it_has_not_seen(server):
+    """Sending used to move the sender's cursor past everything before it."""
+    cast(server, "from bob")
+    do(server, "broadcast", {"from_agent": LANE, "message": "my own", "scope": "sq"})
+    shown = read_direct(server, "get_broadcasts_for_agent")
+    assert "from bob" in shown and "my own" not in shown
+
+
+def test_a_lanes_own_broadcast_is_never_its_news(server):
+    do(server, "broadcast", {"from_agent": LANE, "message": "my own", "scope": "sq"})
+    assert read_direct(server, "get_broadcasts_for_agent") == ""
+    cast(server, "from bob")
+    assert "my own" not in read_direct(server, "get_broadcasts_for_agent")
+
+
+def test_a_pushed_broadcast_does_not_absorb_an_unconfirmed_one(server, db):
+    """The hub used to take a live push as proof of everything before it."""
+    cast(server, "one")
+    read_direct(server, "get_broadcasts_for_agent")
+    cast(server, "two")
+    gen = server._hub_registry.generation(LANE) or "g"
+    server._hub_registry.generation = lambda name: gen
+    hub._get_db(db).execute(
+        "UPDATE agents SET broadcast_pending_id = (SELECT MAX(id) FROM messages),"
+        " broadcast_pending_gen = ? WHERE name = ?", (gen, LANE))
+    hub._get_db(db).commit()
+    shown = read_direct(server, "get_broadcasts_for_agent")
+    assert "one" in shown and "two" in shown
