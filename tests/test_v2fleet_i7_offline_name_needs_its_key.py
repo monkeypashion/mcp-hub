@@ -6,17 +6,22 @@ gone) is open: a session with no key takes the name through register(), any
 tool call naming the lane, or ?agent= and the sweep. It is then the bound
 session, which is one of THE RULE's three doors, so it reads the inbox.
 
-Now a KEYED name, armed or not, live or empty, in observe as in enforce, is
-bound only by a caller presenting its key, by the verified operator, or by
-the session already holding it. A refused register names the fix and leaves
-the lane one low-priority notice. A keyless tool call still runs; it binds
-nothing. An UNKEYED name, and mode off, keep today's behaviour.
+Now an ARMED name (its lane has registered with its key at least once), live
+or empty, in observe as in enforce, is bound only by a caller presenting its
+key, by the verified operator, or by the session already holding it. A
+refused register names the fix and leaves the lane one low-priority notice. A
+keyless tool call still runs; it binds nothing.
+
+Not covered, on purpose: a keyed name that never armed. Its lane's session may
+not carry the key yet, and a deploy empties every seat, so closing it would
+cut that lane off. It closes by itself at the lane's first keyed register. An
+UNKEYED name, and mode off, keep today's behaviour.
 
 FALSIFIERS (red on the base by behaviour): the three doors, the inbox, the
-hub restart, the wrong key.
+hub restart, the wrong key, the first keyed register closing the name.
 GUARDS: the key binds an empty seat through each door, also right after a hub
 restart; the verified operator; a bound session registers again without the
-key; unkeyed; mode off.
+key; a keyed, never-armed name is not locked out; unkeyed; mode off.
 """
 
 from __future__ import annotations
@@ -258,11 +263,10 @@ def _unread(db: Path, name: str) -> int:
         " AND body='for-x-only'", (name,)).fetchone()["c"]
 
 
-@ARMED
 @MODE
 async def test_e1_register_does_not_take_an_empty_seat(
-        h, db, monkeypatch, mode, arm):
-    await _offline(h, "x", arm=arm)
+        h, db, monkeypatch, mode):
+    await _offline(h, "x")
     monkeypatch.setenv(MODE_ENV, mode)
     s2 = _new(h)
     for _attempt in range(2):
@@ -286,9 +290,8 @@ async def test_e1_the_lane_is_told_once(h, db):
     assert "offline" in notices[0]["body"], notices[0]["body"]
 
 
-@ARMED
-async def test_e2_a_tool_call_does_not_take_an_empty_seat(h, db, arm):
-    await _offline(h, "x", arm=arm)
+async def test_e2_a_tool_call_does_not_take_an_empty_seat(h, db):
+    await _offline(h, "x")
     s2 = _new(h)
     out = await _call(h.server, "send",
                       {"from_agent": "x", "to": "bob", "message": "e2-body"},
@@ -301,9 +304,8 @@ async def test_e2_a_tool_call_does_not_take_an_empty_seat(h, db, arm):
     assert "for-x-only" not in await _inbox(h, "x", s2)
 
 
-@ARMED
-async def test_e3_the_sweep_does_not_give_away_an_empty_seat(h, db, arm):
-    await _offline(h, "x", arm=arm)
+async def test_e3_the_sweep_does_not_give_away_an_empty_seat(h, db):
+    await _offline(h, "x")
     s2 = _new(h)
     await h.request(h.sids[id(s2)], agent="x")
     await h.sweep()
@@ -311,10 +313,9 @@ async def test_e3_the_sweep_does_not_give_away_an_empty_seat(h, db, arm):
     assert "for-x-only" not in await _inbox(h, "x", s2)
 
 
-@ARMED
-async def test_e4_a_hub_restart_does_not_open_the_name(h, db, arm):
+async def test_e4_a_hub_restart_does_not_open_the_name(h, db):
     """Every deploy empties every seat at once."""
-    await _offline(h, "x", arm=arm)
+    await _offline(h, "x")
     h2 = _Hub(db)
     assert h2.registry.get("x") is None
     s2 = _new(h2)
@@ -332,6 +333,20 @@ async def test_e5_another_names_key_does_not_open_it(h, db):
     s2 = _new(h)
     out = await _call(h.server, "register", {"name": "x", "project": "p"},
                       _Ctx(s2, {KEY_HEADER: other}))
+    assert out.startswith("REFUSED"), out
+    assert h.registry.get("x") is not s2
+
+
+async def test_e6_the_first_keyed_register_closes_the_name(h, db):
+    kx = await _offline(h, "x", arm=False)
+    s1 = _new(h)
+    out = await _call(h.server, "register", {"name": "x", "project": "p"},
+                      _Ctx(s1, {KEY_HEADER: kx}))
+    assert out.startswith("Registered"), out
+    h.disconnect(s1)
+    s2 = _new(h)
+    out = await _call(h.server, "register", {"name": "x", "project": "p"},
+                      _Ctx(s2))
     assert out.startswith("REFUSED"), out
     assert h.registry.get("x") is not s2
 
@@ -384,6 +399,26 @@ async def test_guard_a_bound_session_registers_again_without_the_key(h, db):
                           _Ctx(s1))
         assert out.startswith("Registered"), out
         assert h.registry.get("x") is s1
+
+
+@pytest.mark.parametrize("door", ["register", "touch", "sweep"])
+async def test_guard_a_never_armed_name_is_not_locked_out(h, db, door):
+    """A lane whose session does not carry its key yet survives a deploy."""
+    await _offline(h, "x", arm=False)
+    h2 = _Hub(db)
+    s2 = _new(h2)
+    if door == "register":
+        out = await _call(h2.server, "register", {"name": "x", "project": "p"},
+                          _Ctx(s2))
+        assert out.startswith("Registered"), out
+    elif door == "touch":
+        await _call(h2.server, "send",
+                    {"from_agent": "x", "to": "bob", "message": "back"},
+                    _Ctx(s2))
+    else:
+        await h2.request(h2.sids[id(s2)], agent="x")
+        await h2.sweep()
+    assert h2.registry.get("x") is s2, f"{door}: a never-armed lane is cut off"
 
 
 async def test_guard_an_unkeyed_name_is_as_before(h, db):

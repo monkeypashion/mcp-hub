@@ -338,10 +338,11 @@ async def test_guard_c2_with_the_key_re_points(h):
 
 
 async def test_guard_an_unbound_name_binds_on_its_next_tool_call(h):
-    _kx, _s1 = await _seat(h, "x")
+    kx, _s1 = await _seat(h, "x")
     await _call(h.server, "register", {"name": "bob", "project": "p"})
     h.registry.unbind_name("x")
     s2 = _new(h)
     await _call(h.server, "send",
-                {"from_agent": "x", "to": "bob", "message": "back"}, _Ctx(s2))
+                {"from_agent": "x", "to": "bob", "message": "back"},
+                _Ctx(s2, {KEY_HEADER: kx}))
     assert h.registry.get("x") is s2
