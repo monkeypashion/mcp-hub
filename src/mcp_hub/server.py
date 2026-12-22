@@ -1760,11 +1760,12 @@ def _ensure_url_identity_patched() -> None:
             logger.exception("url-identity capture failed; request unaffected")
         result = await original(self, scope, receive, send)
         # AFTER the library has handled it: a DELETE has now terminated the
-        # transport, and this is where it stops being held. Done here rather
-        # than by a timer because `session_idle_timeout` would also reap
-        # LIVE-but-idle sessions — which is precisely what a bound agent
-        # between wakes is, so arming it would trade this leak for silent
-        # unwakeability.
+        # transport, and this is where it stops being held. A client that
+        # never sends one is left to the library's `session_idle_timeout`
+        # (on by default since mcp 1.30.0). That limit counts an open GET
+        # stream as a request in flight, so a bound agent between wakes is
+        # never closed by it; only a session nobody is listening on is.
+        # tests/test_quiet_listener_outlives_idle_limit.py holds it to that.
         if (scope.get("method") or "").upper() == "DELETE":
             deleted_sid = ""
             for k, v in scope.get("headers") or ():
