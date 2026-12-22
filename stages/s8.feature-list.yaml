@@ -1,0 +1,248 @@
+# s8 = record revision 22 of the `v2-fleet` feature set.
+#
+# DERIVED, not hand-written: read from Vortex's own feature list (GET /api/projects/v2-fleet/feature-list)
+# and compared field by field with the parent record (record revision 21)
+# (64099fa5-5180-4729-9f9b-f3cc1b87a552, sha af5ec8ec751234d367c457061cf543ce8d2512b960fa30549ea5a7aed3703d50), by staged/stage_record.py: no entry script, the
+# project's agreed features as they are in Vortex. Every other feature is carried and re-earned. Sent as
+# order_as_sent (JSON).
+
+feature_set_key: v2-fleet
+parent: revision 21
+changed:
+- id: j6-a-folder-lanes-header-carries-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_mh_h1_agent_keys.py);
+    F55 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F55's history).
+    Its fields are unchanged.
+- id: j6-a-lanes-key-rebinds-it-after-a-deploy
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_mh_h1_agent_keys.py);
+    F52 restated in Vortex and agreed at version 6 (no entry script; its reasons are in F52's history).
+    Its fields are unchanged.
+- id: j6-unread-ids-for-the-doorbell
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_mh_h1_agent_keys.py,
+    tests/test_v2fleet_r17_unread_ids.py); F53 restated in Vortex and agreed at version 7 (no entry script;
+    its reasons are in F53's history). Its fields are unchanged.
+added:
+- id: j6-a-keyed-lanes-inbox-is-read-only-by-that-lane
+  name: Only a lane, or the verified operator, reads that lane's inbox
+  description: 'A keyed lane''s inbox is read only by that lane (Vortex 54153; mcp-hub''s step-8 draft
+    (a), H2). On mcp-hub master 8821176e get_messages, unread_ids and get_broadcasts_for_agent pass any
+    caller that is not bound to another name through _reader_refusal (src/mcp_hub/server.py :2453), so
+    an unbound caller with no key drains any lane''s inbox and marks it read. THE RULE (one rule, not
+    the enforce switch): a KEYED name (one with an agent_keys row, while MCP_HUB_AGENT_KEYS is not off)
+    is served, or acted for, only by (1) the session bound to it, (2) a request presenting its key, or
+    (3) a verified operator (the operator token header). It holds whatever the name''s armed state and
+    in observe mode as well as enforce. With MCP_HUB_AGENT_KEYS=off nothing changes. An UNKEYED name keeps
+    today''s behaviour: that is the stated residual, closed by the hardening rollout (not this revision).
+    Now _reader_refusal applies the rule after the key gate: a caller that is none of the three gets a
+    refusal, and a refusal reads nothing and marks nothing (no row read, no cursor moved). Its text names
+    the fix: "present this name''s key (the Stop hook does), or register first". The Stop hook''s drain,
+    the heartbeat daemon and `mcp-hub focus` call unbound by design and present the lane''s key, so they
+    pass (mcp-hub''s prod read: 0 keyless or wrong-key drains on a keyed name in 24h). mcp-hub''s code.
+    STANDARD. Build scope: src/mcp_hub/server.py and the new frozen test file. Its base is cut on mcp-hub
+    master 8821176e.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_s8_inbox_read_only_by_its_lane.py
+  dependencies:
+  - j6-every-connection-carries-the-lanes-key
+  - j6-unread-ids-for-the-doorbell
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_inbox_read_only_by_its_lane.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_r17_unread_ids.py
+      tests/test_audit_2026_10_13.py tests/test_mh_h1_agent_keys.py tests/test_stop_hook_noop_drain.py
+    success_criteria: A lane's unread messages can be read only by that lane's own session, a caller holding
+      its key, or the verified operator; anyone else is refused, reads nothing and leaves every message
+      unread.
+- id: j6-another-lane-sees-only-its-own-messages-with-a-lane
+  name: A lane's history shows another lane only the messages between the two of them
+  description: 'Another lane sees only its own messages with a lane (Vortex 54153; mcp-hub''s step-8 draft
+    (a''), H3). On mcp-hub master 8821176e get_history(<agent>) (server.py :5647) returns every message
+    to or from the name to any caller the key gate lets through; mcp-hub''s prod read: 8 keyed lanes had
+    a wrong-key history read in the last 24h; brain''s history has been read with no key 9,994 times since
+    its key was armed. THE RULE (one rule, not the enforce switch): a KEYED name (one with an agent_keys
+    row, while MCP_HUB_AGENT_KEYS is not off) is served, or acted for, only by (1) the session bound to
+    it, (2) a request presenting its key, or (3) a verified operator (the operator token header). It holds
+    whatever the name''s armed state and in observe mode as well as enforce. With MCP_HUB_AGENT_KEYS=off
+    nothing changes. An UNKEYED name keeps today''s behaviour: that is the stated residual, closed by
+    the hardening rollout (not this revision). Now, for a keyed agent name: the owner (bound, its key,
+    or the verified operator) gets the full history as today; another PROVEN identity Y (a session bound
+    to Y, or a request presenting Y''s key, resolved by _key_holder) gets only the messages from Y to
+    the name and from the name to Y. A key whose holder is another name Y (by _key_holder) is Y''s identity,
+    not a wrong key for the name: it goes to the pairwise view, is not judged by the name''s key verdict
+    first, and writes no would-refuse row for the name, in observe and in enforce (mcp-hub 54176: on the
+    base, enforce refuses it before the pairwise path). A caller with no proven identity gets a refusal
+    that says to present a key or register. `#channel` history is unchanged (open by design). The lanes
+    reading other lanes'' history today will see pairwise views only: that is intended (it keeps "what
+    did X say to me" and closes "what is X saying to everyone"). mcp-hub''s code. STANDARD. Build scope:
+    src/mcp_hub/server.py and the new frozen test file. Its base is cut on mcp-hub master 8821176e.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_s8_history_is_pairwise.py
+  dependencies:
+  - j6-every-connection-carries-the-lanes-key
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_history_is_pairwise.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_r6_falsifiers.py
+      tests/test_priority_routing.py tests/test_shadow_surface.py tests/test_stop_hook_noop_drain.py tests/test_mh_h1_agent_keys.py
+    success_criteria: Another lane reading a lane's history sees only the messages between the two of
+      them; the lane itself and the verified operator see all of it; a caller who proves no identity is
+      refused; channel history is unchanged.
+- id: j6-a-live-lanes-seat-is-not-taken-without-its-key
+  name: A live lane's session cannot be taken over without the lane's key
+  description: 'A live lane''s seat is not taken without its key (Vortex 54153; mcp-hub''s step-8 draft
+    (b) H1 and (c)). On mcp-hub master 8821176e three paths re-point a LIVE, push-deliverable binding
+    with no key proof: register() (server.py :3120, the "DELIBERATELY UNGATED" comment at :3253), touch_session
+    (:2585, every tool call that names the lane) and the url-rebind sweep (:2137, armed on prod), whose
+    docstring says a live deliverable binding is never fought while the code re-points whenever a newer
+    GET-holding transport carries ?agent=X (for an unarmed name ?agent= is typed by whoever opens the
+    stream, and clientInfo name is client-asserted). Now, for X held by S1 and a new session S2: (1) register(X):
+    S1 unbound or not push-deliverable binds S2 silently, as today; S1 live and deliverable binds S2 and
+    records DISPLACED, as today, only when S2 is key-verified for X or the verified operator; otherwise
+    REFUSED: S1 keeps the binding, X''s inbox gets a low-priority notice "a session tried to register
+    as you while yours was live; refused", and the refusal says "if you just restarted, your old session
+    is still attached; your next tool call binds once it is gone". (2) touch_session binds only when X
+    is unbound or its binding is not deliverable, or the caller is key-verified for X; otherwise it binds
+    nothing and logs the decision (not a refusal: the caller''s tool call still runs). (3) The sweep re-points
+    a live, deliverable binding only for a key-tagged or key-verified transport; unbound or undeliverable
+    targets bind as today. The :3253 comment is rewritten: its concern was a client-asserted string, and
+    this gate reads binding liveness and the key, which the client does not assert. mcp-hub''s code. STANDARD.
+    Build scope: src/mcp_hub/server.py and the new frozen test file. Its base is cut on mcp-hub master
+    8821176e.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_s8_live_seat_needs_its_key.py
+  dependencies:
+  - j6-a-lanes-key-rebinds-it-after-a-deploy
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_live_seat_needs_its_key.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_from_agent_gates.py
+      tests/test_session_registry.py tests/test_v2fleet_r16_key_rebinds.py tests/test_mh_h1_agent_keys.py
+      tests/test_presence.py
+    success_criteria: While a lane's session is live, no other session can take its place without the
+      lane's key or the verified operator; a refused attempt is told to the lane; a restart carrying the
+      lane's key binds at once; one without it binds once the old session is gone.
+- id: j6-only-a-verified-operator-skips-wake-batching
+  name: Only a verified operator's message wakes a lane at once by name
+  description: 'Only a verified operator skips wake-batching (Vortex 54153; mcp-hub''s step-8 draft H4).
+    On mcp-hub master 8821176e send, broadcast and post (server.py :3790, :4002, :4448) skip wake-batching
+    for any from_agent in _OPERATOR_SENDERS ("operator-console", "operator"), a name anyone can register.
+    Now each of the three sites tests the grade already in scope from _attribution: grade == "operator-verified"
+    (the operator token header matched). So over the network, with no operator token configured, no sender
+    skips wake-batching by name; a call with no network request (stdio or in-process) keeps rule 2a by
+    name, the same local-trust scope as THE RULE (mcp-hub 54378), so the carried tests/test_wake_batching.py
+    is unchanged; CLAUDE.md''s rule-2a line says so; urgent still wakes, and so does a reply to the recipient''s
+    last turn, as today. mcp-hub''s code. SIMPLE. Build scope: src/mcp_hub/server.py, CLAUDE.md and the
+    new frozen test file. Its base is cut on mcp-hub master 8821176e.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_s8_wake_skip_needs_operator_grade.py
+  - CLAUDE.md
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_wake_skip_needs_operator_grade.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_operator_verification.py
+      tests/test_priority_routing.py tests/test_v2fleet_r7_falsifiers.py
+    success_criteria: A normal or low message wakes its recipient at once because of who sent it only
+      when the sender is the verified operator; a session that merely calls itself the operator is batched
+      like any lane.
+- id: j6-only-a-lane-changes-its-own-state
+  name: Only a lane, or the verified operator, changes that lane's focus, bio, squads, mutes or online
+    state
+  description: 'Only a lane changes its own state (Vortex 54153; mcp-hub''s step-8 draft, focus Medium
+    and update_bio Low; mcp-hub 54167 adds unregister, set_squads and mute_squad). On mcp-hub master 8821176e:
+    focus (server.py :6293) takes no context at all, so anyone can silence any lane''s non-urgent wakes
+    for up to 8 hours; update_bio (:3345) has no identity check; unregister (:3588, marks the lane offline),
+    set_squads (:3362, REPLACES its squads, so it can drop a lane from every squad) and mute_squad (:3452)
+    pass an unbound caller with no key (_attribution grades it ''asserted''). THE RULE (one rule, not
+    the enforce switch): a KEYED name (one with an agent_keys row, while MCP_HUB_AGENT_KEYS is not off)
+    is served, or acted for, only by (1) the session bound to it, (2) a request presenting its key, or
+    (3) a verified operator (the operator token header). It holds whatever the name''s armed state and
+    in observe mode as well as enforce. With MCP_HUB_AGENT_KEYS=off nothing changes. An UNKEYED name keeps
+    today''s behaviour: that is the stated residual, closed by the hardening rollout (not this revision).
+    Now all five verbs apply the rule; focus gains the call context to do so. A refusal changes nothing
+    and is recorded under the verb''s own action name (focus, update_bio, unregister, set_squads, mute_squad),
+    not "speak", so after deploy a refusal is attributable to a verb. `mcp-hub focus` and `mcp-hub mute`
+    connect with the lane''s key (_with_agent_key) and pass; mcp-hub found no other caller of set_squads,
+    unregister or update_bio outside lanes'' own bound sessions and the operator. Speech and records (send,
+    post, broadcast, tasks, decisions, evidence, memory) stay graded ''asserted'' and under the enforce
+    switch: the stated residual. mcp-hub''s code. STANDARD. Build scope: src/mcp_hub/server.py and the
+    new frozen test file. Its base is cut on mcp-hub master 8821176e.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_s8_only_a_lane_changes_its_own_state.py
+  dependencies:
+  - j6-every-connection-carries-the-lanes-key
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_only_a_lane_changes_its_own_state.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_focus_mode.py
+      tests/test_focus_visibility.py tests/test_audit_2026_10_13.py tests/test_v2fleet_r17_lane_doorbell.py
+      tests/test_broadcast_scope.py tests/test_presence.py
+    success_criteria: A lane's focus, bio, squads, squad mutes and online state are changed only by that
+      lane's session, a caller holding its key, or the verified operator; anyone else is refused and nothing
+      changes.
+- id: j6-a-lane-name-is-never-a-file-path
+  name: A lane name taken from a repo can never make the hooks delete a file outside the hub's folder
+  description: 'A lane name is never a file path (Vortex 54153; mcp-hub''s step-8 draft, NEW Medium from
+    hold.py; reshaped with features-json 54127). On mcp-hub master 8821176e hold.py builds ~/.mcp-hub/hold-boundary/<name>.json
+    and hold-notice/<name>.json from the name with no check (clear_boundary :107 and clear_notice_marker
+    :228 unlink), and the Stop hook calls both on every turn end for an unheld lane. The name can come
+    from the legacy marker <cwd>/.claude/hub-agent.json, which _discover_agent_from_marker (src/mcp_hub/cli.py
+    :5411) does not validate and the opt-in list does not gate, so a repo committing {"name": "../../.claude/settings"}
+    unlinks ~/.claude/settings.json (mcp-hub proved it in a scratch HOME; not run end to end against the
+    live hub). Now: (1) _discover_agent_from_marker returns (None, None) for a name that is not plain
+    by _PLAIN_LANE_NAME (cli.py :2334), as for an unreadable marker (F56); NOT at _resolve_agent_identity,
+    which would turn F55''s frozen test_h4_ensure_for_a_path_shaped_name_writes_nothing red; (2) every
+    hold.py function that builds a path refuses a name that is not plain before building it (defence in
+    depth): it reads as not held, and writes or deletes nothing. mcp-hub''s code. SIMPLE. Build scope:
+    src/mcp_hub/cli.py, src/mcp_hub/hold.py and the new frozen test file. Its base is cut on mcp-hub master
+    8821176e.'
+  files:
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/hold.py
+  - tests/test_v2fleet_s8_lane_name_is_never_a_path.py
+  dependencies:
+  - j6-a-folder-lanes-header-carries-its-key
+  - j6-a-bad-marker-names-no-lane
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_lane_name_is_never_a_path.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_hold_turn_boundary.py
+      tests/test_v2fleet_r16_1_folder_lane_header.py tests/test_v2fleet_bad_marker_names_no_lane.py tests/test_seat.py
+    success_criteria: A lane name that is not a plain lane name, whether from a folder marker or passed
+      to the hold files, names no lane and touches no file; the hooks never write or delete outside ~/.mcp-hub.
+- id: j6-the-hub-guide-states-the-key-modes-real-default
+  name: The hub's guide states the key setting's real default
+  description: 'The hub''s guide states the key mode''s real default (Vortex 54153; mcp-hub''s step-8
+    draft, doc fix). On mcp-hub master 8821176e CLAUDE.md line 70 says `MCP_HUB_AGENT_KEYS=off|observe|enforce`
+    (default observe), but _agent_key_mode() (server.py :246) returns ''off'' unless the variable is set.
+    Now that line says the code default is `off` and the live hub runs `observe`. mcp-hub''s code. SIMPLE.
+    Build scope: CLAUDE.md and the new frozen test file. Its base is cut on mcp-hub master 8821176e.'
+  files:
+  - CLAUDE.md
+  - tests/test_v2fleet_s8_guide_states_key_default.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_guide_states_key_default.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_mh_h1_agent_keys.py
+    success_criteria: The hub's guide says the key setting defaults to off in the code and that the live
+      hub runs observe, matching what the code does.
