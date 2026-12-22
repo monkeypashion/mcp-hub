@@ -388,6 +388,23 @@ def test_a_keyed_lanes_mail_is_confirmed_only_by_that_lane(server, db):
     assert said.startswith("REFUSED") and unread(db) == 1
 
 
+@pytest.mark.parametrize("keyed", [True, False])
+def test_a_plain_read_leaves_mail_unread_until_that_lane_confirms_it(server, db, keyed):
+    """What G1 and G4 of the step 8 file no longer say, now that they drain
+    the way the Stop hook does."""
+    headers = {}
+    if keyed:
+        key = do(server, "claim_agent_key", {"name": LANE}).split("AGENT-KEY: ")[1].split()[0]
+        headers = {"x-mcp-hub-agent-key": key}
+    dm(server, "the plan changed")
+    assert "the plan changed" in do(server, "get_messages", {"agent_name": LANE},
+                                    headers=headers)
+    assert unread(db) == 1
+    do(server, "confirm_received",
+       {"agent_name": LANE, "refs": ref(db, "the plan changed")}, headers=headers)
+    assert unread(db) == 0
+
+
 # ---- older clients, older hubs, no network ----------------------------------
 
 
