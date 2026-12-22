@@ -8,8 +8,8 @@ the url-rebind sweep (?agent=X is typed by whoever opens the stream).
 Now, for a KEYED name X held by a live session S1 and a new session S2:
 register(X) binds S2 only with X's key or the verified operator (recording
 DISPLACED, as today); otherwise it is REFUSED, S1 keeps the seat and X's
-inbox gets one low-priority notice. A dead binding is replaced exactly as
-today, so an ordinary restart is never refused. touch_session binds nothing
+inbox gets one low-priority notice. An ordinary restart presents the key and
+is never refused (an EMPTY seat without the key: roadmap item 7's file). touch_session binds nothing
 over a live seat without the key, and the tool call still runs. The sweep
 moves a live seat only to a transport carrying the name's key.
 
@@ -288,11 +288,11 @@ async def test_c2_the_sweep_does_not_move_a_live_seat(h, db):
 
 
 async def test_g2_an_ordinary_restart_binds_silently(h, db):
-    _kx, s1 = await _seat(h, "x")
+    kx, s1 = await _seat(h, "x")
     h.disconnect(s1)
     s2 = _new(h)
     out = await _call(h.server, "register", {"name": "x", "project": "p"},
-                      _Ctx(s2))
+                      _Ctx(s2, {KEY_HEADER: kx}))
     assert out.startswith("Registered"), out
     assert h.registry.get("x") is s2
     assert _hub_notices(db, "x") == []
