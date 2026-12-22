@@ -19,6 +19,7 @@ import mcp
 import mcp.client.streamable_http as streamable_http
 
 KEY_HEADER = "x-mcp-hub-agent-key"
+HOST = "100.64.0.9"
 
 
 class Sess:
@@ -37,11 +38,11 @@ class Sess:
 
 
 class Ctx:
-    def __init__(self, headers=None, session=None):
+    def __init__(self, headers=None, session=None, host=HOST):
         self.session = session or Sess()
         self.request_context = SimpleNamespace(request=SimpleNamespace(
             headers={k.lower(): v for k, v in (headers or {}).items()},
-            client=SimpleNamespace(host="100.64.0.9", port=1)))
+            client=SimpleNamespace(host=host, port=1) if host else None))
 
 
 def text(result) -> str:
@@ -53,9 +54,10 @@ def text(result) -> str:
     return str(result)
 
 
-async def call(server, name, args, headers=None, session=None) -> str:
+async def call(server, name, args, headers=None, session=None,
+               host=HOST) -> str:
     return text(await server._tool_manager.call_tool(
-        name, args, context=Ctx(headers, session)))
+        name, args, context=Ctx(headers, session, host)))
 
 
 def install(monkeypatch, server, *, lose=(), before=None):

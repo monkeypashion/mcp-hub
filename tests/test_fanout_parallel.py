@@ -3,18 +3,15 @@
 Before this change, broadcast and post iterated recipients with sequential
 `await push_channel(...)`. Latency was sum(per-recipient send time). With
 the anyio task-group fan-out, latency drops to ≈ max(per-recipient send
-time) — the slowest single recipient. These tests assert that property.
+time) — the slowest single recipient.
 
-The tests patch `registry.push` with an async function that sleeps for a
-fixed per-call duration, then time the tool invocation. The assertion is
-"elapsed is closer to max than to sum" — generous enough to avoid CI
-flakiness while still being a clear regression signal if someone removes
-the parallel fan-out.
+The tests patch `registry.push` with one that does not return until all five
+pushes are in flight together. A sequential loop never gets a second one
+started, whatever the speed of the machine, so nothing here is timed.
 """
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,25 +63,27 @@ async def _register_and_bind(server, names: list[str]) -> None:
         registry.bind(n, _FakeSess())
 
 
-# Per-recipient delay used by the patched push. 100ms × 5 recipients =
-# 500ms serial vs ~100ms parallel. The gap is wide enough that even
-# noisy CI shouldn't false-positive against the parallel assertion.
-_PER_PUSH_DELAY_S = 0.1
+class _Together:
+    """Stand-in for registry.push: each push waits for the rest to start.
+    The wait is long because only a sequential fan-out ever reaches it."""
 
+    def __init__(self, expected: int) -> None:
+        self.expected, self.started, self.peak = expected, 0, 0
+        self.all_in = anyio.Event()
 
-async def _delayed_push(*_args, **_kwargs) -> bool:
-    """Stand-in for registry.push that simulates a slow recipient send."""
-    await anyio.sleep(_PER_PUSH_DELAY_S)
-    return True
+    async def push(self, *_args, **_kwargs) -> bool:
+        self.started += 1
+        self.peak = max(self.peak, self.started)
+        if self.started == self.expected:
+            self.all_in.set()
+        with anyio.move_on_after(5):
+            await self.all_in.wait()
+        self.started -= 1
+        return True
 
 
 async def test_broadcast_fans_out_in_parallel(server):
-    """5 recipients × 100ms-per-push must complete in ≈ 100ms, not 500ms.
-
-    Asserts elapsed < sum(delays) / 2 — the parallel path is at most max
-    plus scheduling overhead; the serial path would be at least sum. The
-    midpoint is a safe regression boundary.
-    """
+    """All 5 recipients' pushes are in flight at the same moment."""
     await _call_tool(server, "register", {"name": "sender", "project": "proj_sender"})
     await _register_and_bind(
         server,
@@ -92,8 +91,8 @@ async def test_broadcast_fans_out_in_parallel(server):
     )
 
     registry = server._hub_registry  # type: ignore[attr-defined]
-    with patch.object(registry, "push", side_effect=_delayed_push):
-        t0 = time.monotonic()
+    pushes = _Together(5)
+    with patch.object(registry, "push", side_effect=pushes.push):
         out = await _call_tool(
             server, "broadcast",
             {
@@ -103,14 +102,8 @@ async def test_broadcast_fans_out_in_parallel(server):
                 "priority": "urgent",
             },
         )
-        elapsed = time.monotonic() - t0
 
-    expected_serial_floor = _PER_PUSH_DELAY_S * 5
-    assert elapsed < expected_serial_floor / 2, (
-        f"broadcast took {elapsed:.3f}s for 5 × {_PER_PUSH_DELAY_S}s pushes — "
-        f"expected parallel fan-out (≈ {_PER_PUSH_DELAY_S}s), got serial-shaped "
-        f"timing (>= {expected_serial_floor / 2:.3f}s)"
-    )
+    assert pushes.peak == 5, f"{pushes.peak} of 5 pushes in flight together"
     assert "woke 5/5" in out
 
 
@@ -134,8 +127,8 @@ async def test_post_fans_out_in_parallel(server):
         )
 
     registry = server._hub_registry  # type: ignore[attr-defined]
-    with patch.object(registry, "push", side_effect=_delayed_push):
-        t0 = time.monotonic()
+    pushes = _Together(5)
+    with patch.object(registry, "push", side_effect=pushes.push):
         out = await _call_tool(
             server, "post",
             {
@@ -145,14 +138,8 @@ async def test_post_fans_out_in_parallel(server):
                 "priority": "urgent",
             },
         )
-        elapsed = time.monotonic() - t0
 
-    expected_serial_floor = _PER_PUSH_DELAY_S * 5
-    assert elapsed < expected_serial_floor / 2, (
-        f"post took {elapsed:.3f}s for 5 × {_PER_PUSH_DELAY_S}s pushes — "
-        f"expected parallel fan-out (≈ {_PER_PUSH_DELAY_S}s), got serial-shaped "
-        f"timing (>= {expected_serial_floor / 2:.3f}s)"
-    )
+    assert pushes.peak == 5, f"{pushes.peak} of 5 pushes in flight together"
     assert "woke 5/5 connected subscriber" in out
 
 
