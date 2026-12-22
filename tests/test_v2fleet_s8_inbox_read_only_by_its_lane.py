@@ -201,7 +201,8 @@ async def test_a3_the_mode_is_not_the_switch_unarmed_in_observe(server, db):
 
 async def test_g1_the_stop_hooks_drain_presenting_the_key(server, db):
     kx, *_ = await _world(server)
-    out = await _call(server, "get_messages", {"agent_name": "keyed-x"},
+    out = await _call(server, "get_messages", {"agent_name": "keyed-x",
+                                             "mark_idle": True},
                       _Ctx(headers={KEY_HEADER: kx}))
     assert "for-x-0" in out and "for-x-2" in out, out
     assert _unread(db, "keyed-x") == 0
@@ -219,7 +220,8 @@ async def test_g_bound_the_lanes_own_session(server, db):
 
 async def test_g4_an_unkeyed_lane_as_today(server, db):
     await _world(server)
-    out = await _call(server, "get_messages", {"agent_name": "plain-z"},
+    out = await _call(server, "get_messages", {"agent_name": "plain-z",
+                                             "mark_idle": True},
                       _Ctx())
     assert "for-z-0" in out and "for-z-1" in out, out
     assert _unread(db, "plain-z") == 0
