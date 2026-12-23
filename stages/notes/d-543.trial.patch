@@ -1,0 +1,565 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 557e9701a335a84a86aecfc1489a57bc7632c693..1d351ce36f8eaf745e712d7bd401e8c863524247 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -67,7 +67,7 @@ It can still DM, `post()` to named channels, and `broadcast(scope="fleet")` —
+ - `get_history(agent_or_channel)` — full history (`#general` for the broadcast feed)
+ - `ping(from_agent)` — interactive heartbeat
+ - `heartbeat(agent_name)` — out-of-session liveness from the daemon. Refreshes an existing binding without rebinding (never clobbers the wake target). **Deliverability-verified**: a binding whose session is no longer push-deliverable is NOT refreshed, and after 3 undeliverable beats it's dropped. Heartbeats must never keep a dead binding warm. Each beat also carries the lane's newest **transcript mtime**, rendered by `list_agents()` as `✍ <age>` — the kind of busy 🟢 and ⚡ cannot see. Stored with the time the report ARRIVED, so a lane that stops reporting reads `✍ not reporting`, never a deepening quiet. Per-CWD, not per-lane.
+-- `claim_agent_key(name)` / `reset_agent_key(name)` — per-agent keys (MH-H1). **CLI only** (`mcp-hub agent-key ensure`): the hub mints a key on a name's first claim, keeps only its sha256, and the CLI persists it 0600 before use; requests present it as `x-mcp-hub-agent-key`. No secret is placed by hand. A key is enforced only once a `register()` has presented it (armed), so a lane is never locked out by its own hook. `MCP_HUB_AGENT_KEYS=off|observe|enforce` (default observe: logs would-be refusals, refuses nothing); `hub_status()` shows keyed/armed counts and claim conflicts. Reset is the operator's, from the hub host or with the operator token
++- `claim_agent_key(name)` / `reset_agent_key(name)` — per-agent keys (MH-H1). **CLI only** (`mcp-hub agent-key ensure`): the hub mints a key on a name's first claim, keeps only its sha256, and the CLI persists it 0600 before use; requests present it as `x-mcp-hub-agent-key`. No secret is placed by hand. A key is enforced only once a `register()` has presented it (armed), so a lane is never locked out by its own hook. `MCP_HUB_AGENT_KEYS=off|observe|enforce`: the code defaults to `off` (deploying issues no key); the live hub runs `observe`, which logs would-be refusals of a speaker and refuses none of them. **One rule holds in observe and enforce alike, armed or not:** a KEYED name's inbox, full history, seat and state (focus, bio, squads, mutes, offline) are reachable only by its bound session, its key, or the verified operator — anyone else is refused and nothing changes; another proven lane reading its history sees only their messages to each other; a live seat is never taken without the key. `hub_status()` shows keyed/armed counts and claim conflicts. Reset is the operator's, from the hub host or with the operator token
+ - `hub_status()` — stats
+ - `evidence(lane)` / `evidence_all()` — each lane's last **substantive** reply, recorded by the Stop hook (an inbox ack never overwrites it). Pull-only, never pushed. Past 6h it reads **NOT REPORTING** with the text withheld. It is EVIDENCE, not status: the brain's merged summary is the brain's, under its name. Hook-written rows grade `asserted`. Mechanism: `src/mcp_hub/evidence.py`
+ 
+@@ -91,7 +91,7 @@ Detail: `docs/lineage-blocked-by.md`.
+ `send`, `post`, `broadcast` accept `"low"` | `"normal"` | `"urgent"`. **Low and normal no longer fire their own wake** — the message queues and rides the recipient's next natural turn, and the **hold sweep** wakes any bound agent whose queued traffic ages past **10 minutes** (`HOLD_MAX_SECONDS`). **Rule 4a (card #73): the sweep fires only when the held set contains something normal-or-above** — a low-only queue waits for a natural turn, restoring low's "never interrupts" promise. Nothing is lost or reordered. Three things wake immediately:
+ 
+ - `"urgent"` — use sparingly: "blocking on you" / "production incident"
+-- **the operator** — `operator-console`/`operator` wake immediately at any priority (rule 2a)
++- **the verified operator** — `operator-console`/`operator` presenting the operator token wake immediately at any priority (rule 2a). Over the network the name alone skips nothing: with no token configured every remote sender is batched (a local stdio call keeps it by name)
+ - **a reply** — any priority whose `in_reply_to` targets a message the recipient sent in **their last turn** wakes its author at once. For posts/broadcasts this wakes just that one author, never the room. **Copy the ⟨ref⟩ into `in_reply_to` when you answer someone — it is the latency lever now, not just lineage.**
+ 
+ Every delivered wake is recorded with its reason (`urgent` | `operator` | `reply` | `hold`) in `wake_log`.
+diff --git a/src/mcp_hub/cli.py b/src/mcp_hub/cli.py
+index 3de83cbab89666ced49440e53aa2e5b14fea1b61..0213fd6f4a0040c76c0d11604e6ac5f6018a6a5b 100644
+--- a/src/mcp_hub/cli.py
++++ b/src/mcp_hub/cli.py
+@@ -5437,12 +5437,36 @@ def _discover_agent_from_marker(cwd: str | None) -> tuple[str | None, str | None
+         return None, None
+     name = data.get("name")
+     project = data.get("project")
++    # v2-fleet step 8 (F67): the marker is a committed file, so its name is
++    # free text, and the hooks build file paths from a lane name. A name
++    # that is not a plain lane name names NO lane: the folder is not a hub
++    # agent, exactly as with no marker at all. A marker with no name field
++    # (or a non-string one) still reads as today: no name, its project.
++    if isinstance(name, str) and not _PLAIN_LANE_NAME.fullmatch(name):
++        return None, None
+     return (
+-        name if isinstance(name, str) and name else None,
++        name if isinstance(name, str) else None,
+         project if isinstance(project, str) and project else None,
+     )
+ 
+ 
++def _marker_name_not_plain(cwd: str | None) -> str | None:
++    """The marker's name when it is a string that is NOT a plain lane name,
++    else None. For the key header's log line only (r18 D1 b: "not plain"),
++    so a refused marker says why; it names no lane and builds no path."""
++    if not cwd:
++        return None
++    try:
++        data = json.loads(
++            (pathlib.Path(cwd) / AGENT_MARKER_PATH).read_text(encoding="utf-8"))
++    except Exception:  # noqa: BLE001 - same reader rule as F56
++        return None
++    name = data.get("name") if isinstance(data, dict) else None
++    if isinstance(name, str) and not _PLAIN_LANE_NAME.fullmatch(name):
++        return name
++    return None
++
++
+ def _resolve_agent_identity(
+     args: argparse.Namespace,
+     payload: dict[str, Any] | None = None,
+@@ -5930,6 +5954,14 @@ def _agent_key_header_action(args: argparse.Namespace) -> int:
+             if name is None:
+                 name, _project = _discover_agent_from_marker(cwd)
+                 source = "marker" if name is not None else "none"
++                if name is None:
++                    raw = _marker_name_not_plain(cwd)
++                    if raw is not None:
++                        # Step 8 (F67): refused by discovery; logged as such.
++                        source = "marker"
++                        line["name"] = raw.encode(
++                            "unicode_escape").decode("ascii")[:64]
++                        line["reason"] = "not plain"
+         line["source"] = source
+         if name is not None:
+             # A not-plain name is free text: escaped, and cut to 64 characters.
+diff --git a/src/mcp_hub/hold.py b/src/mcp_hub/hold.py
+index ef54d1a743f159b0f96faf3b06196bab9eb594db..83f5db9196379083c10b03b95f5f0074470e4ced 100644
+--- a/src/mcp_hub/hold.py
++++ b/src/mcp_hub/hold.py
+@@ -26,6 +26,7 @@ from __future__ import annotations
+ 
+ import json
+ import os
++import re
+ import time
+ from pathlib import Path
+ from typing import Any
+@@ -37,6 +38,27 @@ from typing import Any
+ HARD_STOP_AFTER_SECONDS = 600.0
+ 
+ 
++# v2-fleet step 8 (F67): a lane name becomes a FILE NAME in every builder
++# below, and the name can come from a committed repo file (a folder marker).
++# "../../.claude/settings" once deleted ~/.claude/settings.json through
++# clear_boundary. A name that is not a plain lane name names no lane: it
++# reads as not held, and nothing is written or deleted for it. Same rule as
++# cli._PLAIN_LANE_NAME, anchored (fullmatch), so a plain PREFIX never passes.
++_PLAIN_LANE_NAME = re.compile(r"[a-z0-9_][a-z0-9_-]*")
++
++
++def is_plain_lane_name(agent: object) -> bool:
++    return isinstance(agent, str) and bool(_PLAIN_LANE_NAME.fullmatch(agent))
++
++
++def _lane_file(folder: Path, agent: str) -> Path:
++    """`<folder>/<agent>.json`, or ValueError for a name that is not plain.
++    Every caller already treats an exception as "nothing there"."""
++    if not is_plain_lane_name(agent):
++        raise ValueError(f"not a plain lane name: {agent!r}")
++    return folder / f"{agent}.json"
++
++
+ def held_lanes_path() -> Path:
+     """Where the edge leaves the mirror. Same env override as `edge`."""
+     override = os.environ.get("MCP_HUB_HELD_FILE")
+@@ -61,6 +83,8 @@ def held_entry(agent: str, now: float | None = None) -> dict[str, Any] | None:
+     written.
+     """
+     now = time.time() if now is None else now
++    if not is_plain_lane_name(agent):
++        return None
+     try:
+         raw = json.loads(held_lanes_path().read_text(encoding="utf-8"))
+         entry = (raw.get("held") or {}).get(agent)
+@@ -82,9 +106,8 @@ def stamp_boundary(agent: str, now: float | None = None) -> bool:
+     """
+     now = time.time() if now is None else now
+     try:
+-        d = boundary_dir()
+-        d.mkdir(parents=True, exist_ok=True)
+-        target = d / f"{agent}.json"
++        target = _lane_file(boundary_dir(), agent)
++        target.parent.mkdir(parents=True, exist_ok=True)
+         if target.exists():
+             return True
+         tmp = target.with_suffix(".tmp")
+@@ -98,7 +121,7 @@ def stamp_boundary(agent: str, now: float | None = None) -> bool:
+ 
+ def boundary_reached_at(agent: str) -> float | None:
+     try:
+-        raw = json.loads((boundary_dir() / f"{agent}.json").read_text("utf-8"))
++        raw = json.loads(_lane_file(boundary_dir(), agent).read_text("utf-8"))
+         return float(raw.get("reached_at") or 0) or None
+     except Exception:  # noqa: BLE001
+         return None
+@@ -112,7 +135,7 @@ def clear_boundary(agent: str) -> None:
+     that exists to prevent exactly that.
+     """
+     try:
+-        (boundary_dir() / f"{agent}.json").unlink(missing_ok=True)
++        _lane_file(boundary_dir(), agent).unlink(missing_ok=True)
+     except Exception:  # noqa: BLE001
+         pass
+ 
+@@ -197,7 +220,7 @@ def _state_dir() -> Path:
+ 
+ 
+ def notice_marker_path(agent: str) -> Path:
+-    return _state_dir() / "hold-notice" / f"{agent}.json"
++    return _lane_file(_state_dir() / "hold-notice", agent)
+ 
+ 
+ def notice_delivered(agent: str, entry: dict[str, Any]) -> bool:
+@@ -257,7 +280,7 @@ DEFERRAL_TTL_SECONDS = 600.0
+ def deferral_path(agent: str) -> Path:
+     """`$MCP_HUB_STATE_DIR/hold-deferred/<lane>.json` — squad writes the same
+     name with the roster's spelling of the lane."""
+-    return _state_dir() / "hold-deferred" / f"{agent}.json"
++    return _lane_file(_state_dir() / "hold-deferred", agent)
+ 
+ 
+ def record_deferral(agent: str, *, until: float, owner: str,
+@@ -284,8 +307,8 @@ def deferred(agent: str, now: float | None = None) -> bool:
+     carrying neither falls back to its file's mtime, so a writer that only
+     touches the file still gets a deadline rather than a forever."""
+     now = time.time() if now is None else now
+-    path = deferral_path(agent)
+     try:
++        path = deferral_path(agent)
+         raw = json.loads(path.read_text("utf-8"))
+         if not isinstance(raw, dict):
+             return False
+diff --git a/src/mcp_hub/server.py b/src/mcp_hub/server.py
+index aeb57d5859b7ecf48be24fe625676f90adbae1b5..29cbfa810a58c980c80477e486f1b1fe0c1fcdaf 100644
+--- a/src/mcp_hub/server.py
++++ b/src/mcp_hub/server.py
+@@ -2270,6 +2270,21 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+                                 "key-tagged transport will not be bound", name,
+                             )
+                             continue
++                    # Step 8 (F64): a LIVE, deliverable binding of a keyed
++                    # name moves only to a transport carrying the name's
++                    # key. ?agent= alone is typed by whoever opens the
++                    # stream, armed or not.
++                    if current is not None and _can_deliver_push(current):
++                        held = conn.execute(
++                            "SELECT key_hash FROM agent_keys WHERE name = ?",
++                            (name,),
++                        ).fetchone()
++                        t_hash = getattr(transport, _URL_KEYHASH_ATTR, "")
++                        if (held is not None and _agent_key_mode() != "off"
++                                and not (t_hash and secrets.compare_digest(
++                                    t_hash.encode(),
++                                    held["key_hash"].encode()))):
++                            continue
+                     was_bound = current is not None
+                     registry.bind(name, session, source="url")
+                     conn.execute(
+@@ -2408,6 +2423,153 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+     mcp._mcp_server._hub_key_holder = _key_holder  # type: ignore[attr-defined]
+     mcp._mcp_server._hub_key_mismatch = _key_mismatch  # type: ignore[attr-defined]
+ 
++    # v2-fleet step 8, THE RULE. A KEYED name (an agent_keys row, while
++    # MCP_HUB_AGENT_KEYS is not off) is served, or acted for, only by
++    #   (1) the session bound to it,
++    #   (2) a request presenting its key, or
++    #   (3) the verified operator (the operator token header).
++    # Armed or not, in observe as in enforce: the mode decides what the hub
++    # does about a SPEAKER it cannot prove (MH-H1), not whether one lane may
++    # read or change another. Arming exists so a lane is never locked out by
++    # its own hook, and none of the three doors depends on it: the lane's
++    # own session is bound, and its hook holds the key. An UNKEYED name keeps
++    # today's behaviour: that is the stated residual, closed by the rollout.
++    def _name_keyed(name: str) -> bool:
++        if _agent_key_mode() == "off":
++            return False
++        return _get_db(db_path).execute(
++            "SELECT 1 FROM agent_keys WHERE name = ?", (name,)
++        ).fetchone() is not None
++
++    def _proven_owner(ctx: Context | None, name: str) -> str:
++        """Which door proves this caller IS `name`: 'bound', 'operator' or
++        'key'; "" for none. Reads only, writes nothing."""
++        try:
++            if name in registry.names_for_session(ctx.session):
++                return "bound"
++        except Exception:  # noqa: BLE001
++            pass
++        expected = _operator_token_configured()
++        presented_op = _presented_operator_token(ctx)
++        if expected and presented_op and secrets.compare_digest(
++            presented_op, expected
++        ):
++            return "operator"
++        presented = _presented_header(ctx, AGENT_KEY_HEADER)
++        if presented:
++            row = _get_db(db_path).execute(
++                "SELECT key_hash FROM agent_keys WHERE name = ?", (name,)
++            ).fetchone()
++            if row is not None and secrets.compare_digest(
++                _agent_key_hash(presented).encode(), row["key_hash"].encode()
++            ):
++                return "key"
++        return ""
++
++    def _proven_viewers(ctx: Context | None, name: str) -> list[str]:
++        """The identities other than `name` this caller PROVES: the names its
++        session is bound to, else the one name holding the key it presents.
++        Never a name the caller merely asserts in an argument."""
++        try:
++            bound = sorted(n for n in registry.names_for_session(ctx.session)
++                           if n != name)
++        except Exception:  # noqa: BLE001
++            bound = []
++        if bound:
++            return bound
++        presented = _presented_header(ctx, AGENT_KEY_HEADER)
++        if presented:
++            holder = _key_holder(_agent_key_hash(presented))
++            if holder and holder != name:
++                return [holder]
++        return []
++
++    def _rule_applies(ctx: Context | None, name: str) -> bool:
++        """True when THE RULE governs this call: an HTTP request (stdio and
++        in-process calls are local trust) naming a keyed name."""
++        if ctx is None or _http_request(ctx) is None:
++            return False
++        return _name_keyed(name)
++
++    def _seat_is_live(ctx: Context | None, name: str) -> bool:
++        """True when `name` is bound to a session OTHER than the caller's and
++        that session can still be pushed to right now."""
++        current = registry.get(name)
++        return (current is not None and current is not ctx.session
++                and _can_deliver_push(current))
++
++    _SEAT_NOTICE = (
++        "⚠ a session tried to register as you while yours was live; "
++        "refused. Your session kept the binding. If that was you restarting "
++        "without your key, the new session binds once this one is gone."
++    )
++
++    def _live_seat_refusal(ctx: Context | None, name: str) -> str:
++        """Step 8 (F64): register() never takes a keyed name's LIVE seat
++        without the name's key or the verified operator. One low-priority
++        notice tells the lane (never two unread at once)."""
++        if not _rule_applies(ctx, name) or not _seat_is_live(ctx, name):
++            return ""
++        if _proven_owner(ctx, name) in ("key", "operator"):
++            return ""
++        conn = _get_db(db_path)
++        req = _http_request(ctx)
++        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
++        _note_key_event(conn, name, "register", "refused",
++                        "live seat, no key" + (f" from {peer}" if peer else ""))
++        if conn.execute(
++            "SELECT 1 FROM messages WHERE to_agent = ? AND from_agent = 'hub'"
++            " AND read = 0 AND body = ?", (name, _SEAT_NOTICE),
++        ).fetchone() is None:
++            conn.execute(
++                "INSERT INTO messages (ts, from_agent, to_agent, body,"
++                " priority, attribution) VALUES (?, 'hub', ?, ?, 'low', "
++                "'hub-authored')", (time.time(), name, _SEAT_NOTICE),
++            )
++            conn.commit()
++        return (
++            f"REFUSED: '{name}' is held by a live session, and this register "
++            f"did not present the name's key ({AGENT_KEY_HEADER}) or the "
++            "operator token. Nothing was bound and the live session keeps "
++            "its seat; it has been told. If you just restarted, your old "
++            "session is still attached: your next tool call binds once it is "
++            "gone. A restart carrying the lane's key binds at once."
++        )
++
++    def _owner_refusal(ctx: Context | None, name: str, action: str) -> str:
++        """"" when THE RULE lets this call act for `name`; otherwise the
++        refusal, after one agent_key_events row under the verb's own name."""
++        if not _rule_applies(ctx, name) or _proven_owner(ctx, name):
++            return ""
++        req = _http_request(ctx)
++        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
++        presented = bool(_presented_header(ctx, AGENT_KEY_HEADER))
++        why = ("a key that is not this name's" if presented else "no key") + (
++            f" from {peer}" if peer else "")
++        _note_key_event(_get_db(db_path), name, action, "refused", why)
++        return (
++            f"REFUSED: '{name}' holds an agent key, and this call is not its "
++            "bound session, did not present this name's key "
++            f"({AGENT_KEY_HEADER}) and is not the verified operator. Nothing "
++            "was read, marked or changed. The lane's own session gets through "
++            f"by calling register(name='{name}') first; its hooks present "
++            "this name's key (`mcp-hub agent-key ensure` on the machine that "
++            "owns the name)."
++        )
++
++    def _operator_wakes(ctx: Context | None, grade: str,
++                        from_agent: str) -> bool:
++        """Step 8 (F65): who skips wake-batching because of WHO sent it.
++        Over the network, only the verified operator (the grade the token
++        header earns); a name alone, with or without a token configured, is
++        batched like any lane. A call carrying no network request at all
++        (stdio, in-process) is local trust, as THE RULE scopes it, and keeps
++        rule 2a by name: nobody remote can reach that path."""
++        if grade == "operator-verified":
++            return True
++        local = ctx is None or _http_request(ctx) is None
++        return local and from_agent in _OPERATOR_SENDERS
++
+     def _attribution(ctx: Context | None, from_agent: str) -> tuple[str, str]:
+         """Verify-when-bound (item 34, fo's accidental impersonation): the
+         transport's own binding is the one identity signal that is not
+@@ -2463,6 +2625,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         READS an inbox, and the operator token governs who SENDS as one."""
+         if ctx is None:
+             return ""
++        # Step 8: a keyed inbox is read only through one of THE RULE's three
++        # doors. Checked before anything is read or marked.
++        owner_refusal = _owner_refusal(ctx, agent_name, "read")
++        if owner_refusal:
++            return owner_refusal
+         _grade, key_refusal = _key_gate(ctx, agent_name, "read")
+         if key_refusal:
+             return key_refusal
+@@ -2635,6 +2802,13 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+             return
+         if _key_gate(ctx, name, "touch")[1]:
+             return
++        # Step 8 (F64): a tool call never moves a keyed name's LIVE seat
++        # without the name's key. It binds nothing and the call still runs.
++        if (_rule_applies(ctx, name) and _seat_is_live(ctx, name)
++                and _proven_owner(ctx, name) != "key"):
++            logger.info("touch_session: kept %s's live seat (caller presented "
++                        "no key)", name)
++            return
+         conn = _get_db(db_path)
+         row = conn.execute(
+             "SELECT 1 FROM agents WHERE name = ?", (name,)
+@@ -3155,6 +3329,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         key_grade, key_refusal = _key_gate(ctx, name, "register")
+         if key_refusal:
+             return key_refusal
++        seat_refusal = _live_seat_refusal(ctx, name)
++        if seat_refusal:
++            return seat_refusal
+         now = time.time()
+         conn = _get_db(db_path)
+ 
+@@ -3250,14 +3427,17 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # Bind the current MCP session so we can push channel notifications.
+         # Re-registering from a new session replaces the old binding atomically.
+         #
+-        # DELIBERATELY UNGATED — do not add is_interactive_client (or any
++        # NO CLIENT-ASSERTED GATE — do not add is_interactive_client (or any
+         # client-declared predicate) here. register() is the one binding path
+         # that must never depend on a client-asserted string: if
+         # clientInfo.name ever changes, a gated touch_session degrades to
+         # today's survivable state, but a gated register() would silently
+-        # unbind the entire fleet. That is parked #17, refused three times
+-        # now; the exposure (an ephemeral/headless session calling register
+-        # as an agent) is accepted and kept honest by wake-ack strikes.
++        # unbind the entire fleet. That is parked #17, refused three times.
++        # The one gate register() does carry (_live_seat_refusal, above,
++        # step 8) reads nothing the client asserts: whether the binding it
++        # would replace is LIVE, and whether the caller proved the name by
++        # its key or the operator token. A dead binding is replaced exactly
++        # as before, so an ordinary restart is never refused.
+         if ctx is not None:
+             # W1.3 C4 — VISIBILITY, not prevention (prevention needs
+             # per-agent credentials, a named deferred decision). Ordinary
+@@ -3349,6 +3529,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+             name: Your agent name.
+             bio: Short description of your role, skills, or current focus.
+         """
++        # Step 8 (F66): only the lane (its session, its key, the verified
++        # operator) changes its own state.
++        owner_refusal = _owner_refusal(ctx, name, "update_bio")
++        if owner_refusal:
++            return owner_refusal
+         conn = _get_db(db_path)
+         row = conn.execute("SELECT 1 FROM agents WHERE name = ?", (name,)).fetchone()
+         if not row:
+@@ -3386,6 +3571,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # unregister. Moving someone else would quietly cut them out of their
+         # squads' broadcasts while they went on believing they were listening.
+         # Ephemeral/unbound callers unchanged, as everywhere else.
++        # Step 8 (F66): only the lane (its session, its key, the verified
++        # operator) changes its own state.
++        owner_refusal = _owner_refusal(ctx, name, "set_squads")
++        if owner_refusal:
++            return owner_refusal
+         _grade, attr_err = _attribution(ctx, name)
+         if attr_err:
+             return attr_err
+@@ -3470,6 +3660,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+             squad: Which squad to silence. You must be a member.
+             muted: True to silence, False to start hearing it again.
+         """
++        # Step 8 (F66): only the lane (its session, its key, the verified
++        # operator) changes its own state.
++        owner_refusal = _owner_refusal(ctx, name, "mute_squad")
++        if owner_refusal:
++            return owner_refusal
+         _grade, attr_err = _attribution(ctx, name)
+         if attr_err:
+             return attr_err
+@@ -3594,6 +3789,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # A bound session may only take ITSELF offline (verify-when-bound —
+         # unregistering someone else is the destructive form of fo's
+         # accidental-inversion class). Ephemeral/unbound callers unchanged.
++        # Step 8 (F66): only the lane (its session, its key, the verified
++        # operator) changes its own state.
++        owner_refusal = _owner_refusal(ctx, name, "unregister")
++        if owner_refusal:
++            return owner_refusal
+         _grade, attr_err = _attribution(ctx, name)
+         if attr_err:
+             return attr_err
+@@ -3787,7 +3987,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # lives on in _wake_with_queue, which every non-urgent wake uses so
+         # rule 1's ordering holds (a wake never surfaces its trigger ahead
+         # of earlier queued messages).
+-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
++        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
+             if _reply_wakes_author(conn, reply_ref, to):
+                 outcome = await _wake_with_queue(conn, to, "reply")
+                 if outcome.delivered:
+@@ -3999,7 +4199,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # carve-out: when this broadcast REPLIES to something an eligible
+         # recipient sent in their last turn, that ONE author is woken
+         # immediately — the thread stays fast without waking the squad.
+-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
++        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
+             woken = ""
+             author = ""
+             if reply_ref:
+@@ -4445,7 +4645,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         # subscribers catch up at their next turn. Rule 3 carve-out mirrors
+         # broadcast(): a post replying to something a SUBSCRIBED agent said
+         # in their last turn wakes that one author immediately.
+-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
++        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
+             woken = ""
+             author = ""
+             if reply_ref:
+@@ -5653,10 +5853,24 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+             agent_or_channel: Agent name or channel name (prefix with # for channels).
+             limit: Max messages to return.
+         """
++        # Step 8 (F63): a keyed name's history in full is the owner's (THE
++        # RULE's three doors). Another PROVEN identity sees only the messages
++        # between the two of them: it keeps "what did X say to me" and closes
++        # "what is X saying to everyone". A key held by another name is that
++        # name's identity, not a wrong key for this one, so it is never
++        # judged by this name's key verdict and writes no row against it.
++        pair: list[str] | None = None
+         if not agent_or_channel.startswith("#"):
+-            _grade, key_refusal = _key_gate(ctx, agent_or_channel, "history")
+-            if key_refusal:
+-                return key_refusal
++            if _rule_applies(ctx, agent_or_channel):
++                if not _proven_owner(ctx, agent_or_channel):
++                    pair = _proven_viewers(ctx, agent_or_channel)
++                    if not pair:
++                        return _owner_refusal(ctx, agent_or_channel, "history")
++            else:
++                _grade, key_refusal = _key_gate(
++                    ctx, agent_or_channel, "history")
++                if key_refusal:
++                    return key_refusal
+         conn = _get_db(db_path)
+ 
+         if agent_or_channel.startswith("#"):
+@@ -5666,6 +5880,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+                    WHERE channel = ? ORDER BY ts DESC LIMIT ?""",
+                 (channel, limit),
+             ).fetchall()
++        elif pair is not None:
++            marks = ",".join("?" * len(pair))
++            rows = conn.execute(
++                f"""SELECT id, ts, from_agent, to_agent, channel, body, attribution FROM messages
++                   WHERE (from_agent = ? AND to_agent IN ({marks}))
++                      OR (to_agent = ? AND from_agent IN ({marks}))
++                   ORDER BY ts DESC LIMIT ?""",
++                (agent_or_channel, *pair, agent_or_channel, *pair, limit),
++            ).fetchall()
+         else:
+             rows = conn.execute(
+                 """SELECT id, ts, from_agent, to_agent, channel, body, attribution FROM messages
+@@ -6291,7 +6514,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+ 
+     @mcp.tool()
+     def focus(
+-        agent_name: str, minutes: int = FOCUS_DEFAULT_MINUTES, reason: str = ""
++        agent_name: str, minutes: int = FOCUS_DEFAULT_MINUTES, reason: str = "",
++        ctx: Context | None = None,
+     ) -> str:
+         """Suppress your own wakes for a while — "do not disturb".
+ 
+@@ -6311,6 +6535,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+                 focus immediately.
+             reason: Optional note shown to anyone who tries to reach you.
+         """
++        # Step 8 (F66): only the lane (its session, its key, the verified
++        # operator) changes its own state.
++        owner_refusal = _owner_refusal(ctx, agent_name, "focus")
++        if owner_refusal:
++            return owner_refusal
+         conn = _get_db(db_path)
+         if not conn.execute(
+             "SELECT 1 FROM agents WHERE name = ?", (agent_name,)
