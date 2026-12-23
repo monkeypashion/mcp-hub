@@ -1,0 +1,122 @@
+# s9 = record revision 23 of the `v2-fleet` feature set.
+#
+# DERIVED, not hand-written: read from Vortex's own feature list (GET /api/projects/v2-fleet/feature-list)
+# and compared field by field with the parent record (record revision 22)
+# (82c38f41-3b08-4b46-a418-4849bb9fac93, sha 5a47f842609891f47c31427180405384eeaef058f1304b44569d2ceb3323d35c), by staged/stage_record.py: no entry script, the
+# project's agreed features as they are in Vortex. Every other feature is carried and re-earned. Sent as
+# order_as_sent (JSON).
+
+feature_set_key: v2-fleet
+parent: revision 22
+changed:
+- id: j6-a-folder-lanes-header-carries-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_v2fleet_r16_key_rebinds.py);
+    F55 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F55's history).
+    Its fields are unchanged.
+- id: j6-a-lanes-key-rebinds-it-after-a-deploy
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_v2fleet_r16_key_rebinds.py);
+    F52 restated in Vortex and agreed at version 8 (no entry script; its reasons are in F52's history).
+    Its fields are unchanged.
+- id: j6-a-live-lanes-seat-is-not-taken-without-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_v2fleet_r16_key_rebinds.py,
+    tests/test_v2fleet_s8_live_seat_needs_its_key.py); F64 restated in Vortex and agreed at version 8
+    (no entry script; its reasons are in F64's history). Its fields are unchanged.
+added:
+- id: j6-an-offline-lanes-name-needs-its-key
+  name: An offline lane's name cannot be taken without its key
+  description: 'An offline lane''s name is not taken without its key (mcp-hub roadmap item 7, 58669).
+    The live-seat rule guards a keyed name only while its session is connected. Now a lane that has registered
+    with its key at least once keeps its name when it is offline too: register(), a tool call that names
+    the lane, and ?agent= bind an empty seat only for a caller with the name''s key; register() also takes
+    the verified operator, and the session already bound registers again freely. A refused register says
+    what to run and leaves the lane one low-priority note; a tool call without the key still runs and
+    binds nothing. Same in observe and enforce; keys switched off changes nothing. REPLACES ONE CLAUSE
+    of the live-seat feature''s done line, ''one without it binds once the old session is gone'': that
+    now holds only for a lane that has never registered with its key. KNOWN LIMITS: a lane that used its
+    key once but now connects without it is refused after the next hub restart until it runs agent-key
+    ensure and rebind-url; a lost key needs the operator''s reset; a keyed lane that never registered
+    with its key stays open until it does. ROUTE TO LIVE: the hub (server.py) goes live with mcp-hub''s
+    next hub deploy, on Vortex''s go; the hook and the key command (cli.py), where a feature changes them,
+    reach each machine when its hooks-clone is updated. Either half works with the other''s old version.
+    This record deploys nothing.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_i7_offline_name_needs_its_key.py
+  dependencies:
+  - j6-a-live-lanes-seat-is-not-taken-without-its-key
+  - j6-a-lanes-key-rebinds-it-after-a-deploy
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_i7_offline_name_needs_its_key.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_live_seat_needs_its_key.py
+      tests/test_v2fleet_r16_key_rebinds.py tests/test_url_rebind.py tests/test_from_agent_gates.py tests/test_mh_h1_agent_keys.py
+    success_criteria: Once a lane has registered with its key, no other session can take its name without
+      that key or the verified operator, whether the lane is connected or not and also right after a hub
+      restart. A refused attempt reads nothing, is told how to fix it, and leaves the lane one note. The
+      lane's own key binds it at once. A lane that has never registered with its key, or has none, is
+      bound as before.
+- id: j6-a-refused-inbox-read-is-said-once
+  name: A lane refused its own inbox is told once per session, not on every turn
+  description: 'A lane refused its own inbox is told once per session (mcp-hub 58522, finding 2; Vortex
+    58363). The hub now refuses a keyed lane''s inbox to anyone without the key. The Stop hook printed
+    whatever text came back as direct messages, so a lane whose key file was missing was stopped at every
+    turn end by the same refusal. Now the hook sees a reply that starts with REFUSED: as an error: it
+    is not shown as mail, it goes to the hook''s error output and into the read''s record, and the lane
+    is told once per session what was refused. After that the lane may stop. Nothing is marked read, so
+    the mail arrives when the key is back. KNOWN LIMIT: a refusal first seen while the hook is already
+    re-running after a stop is recorded at once but told at the lane''s next stop. NOT IN: mending the
+    key itself. ROUTE TO LIVE: the hub (server.py) goes live with mcp-hub''s next hub deploy, on Vortex''s
+    go; the hook and the key command (cli.py), where a feature changes them, reach each machine when its
+    hooks-clone is updated. Either half works with the other''s old version. This record deploys nothing.'
+  files:
+  - src/mcp_hub/cli.py
+  - tests/g1_real_hub.py
+  - tests/test_v2fleet_g1_hook_says_a_refusal_once.py
+  dependencies:
+  - j6-a-keyed-lanes-inbox-is-read-only-by-that-lane
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_g1_hook_says_a_refusal_once.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_stop_hook_noop_drain.py
+      tests/test_drain_record.py tests/test_stop_hook_defer_low.py
+    success_criteria: When the hub refuses a lane its inbox, the Stop hook tells the lane so once per
+      session, as a refusal and never as mail, records the read as an error, and lets the lane stop after
+      that. A new session is told again. Nothing is marked read, and a message whose own words look like
+      a refusal is still delivered.
+- id: j6-a-lanes-key-survives-a-lost-answer
+  name: Creating a lane's key survives a lost answer from the hub
+  description: 'Creating a lane''s key survives a lost answer (mcp-hub 58522, finding 3; Vortex 58363).
+    The hub used to make the key and send it back once; if that answer was lost the lane was locked out
+    until an operator reset it. Now the machine makes the key, saves it as <name>.pending (readable only
+    by its user) before asking, and sends it in the header the hub already reads. The hub stores the hash
+    and answers AGENT-KEY-HELD with it; the same key again gets the same answer and changes nothing. Only
+    then does the pending file become <name>.key. The hub refuses a malformed key, a key that belongs
+    to another lane, and a different key for a lane that already has one. A client that sends no key is
+    given one as before, and with an older hub the key that hub made is the one held. NOT IN: changing
+    who may use a key. ROUTE TO LIVE: the hub (server.py) goes live with mcp-hub''s next hub deploy, on
+    Vortex''s go; the hook and the key command (cli.py), where a feature changes them, reach each machine
+    when its hooks-clone is updated. Either half works with the other''s old version. This record deploys
+    nothing.'
+  files:
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/server.py
+  - tests/g1_real_hub.py
+  - tests/test_v2fleet_g1_key_creation_survives_a_lost_answer.py
+  dependencies:
+  - j6-every-connection-carries-the-lanes-key
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_g1_key_creation_survives_a_lost_answer.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_agent_key_client.py
+      tests/test_mh_h1_agent_keys.py
+    success_criteria: When the hub's answer to a new key is lost, asking again ends with the lane holding
+      the key the hub accepted, with no reset. The key is on disk before the hub is asked and never appears
+      in an answer to a client that sent it, nor in an argument. The same key again changes nothing; a
+      malformed key, another lane's key, or a different key for a lane that has one is refused and changes
+      nothing. Older clients and older hubs work as before.
