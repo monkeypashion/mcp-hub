@@ -65,3 +65,24 @@ def _no_watcher_leak():
     api_v1._watchers.clear()
     yield
     api_v1._watchers.clear()
+
+
+@pytest.fixture(autouse=True)
+def _close_the_databases_a_test_opened():
+    """`_get_db` keeps one connection per database file for the life of its
+    thread. The hub has one database; the suite has one per test, and kept
+    them all open.
+
+    History: 2026-12-22, the suite held over 1,700 open files halfway through.
+    Past 1,023, `select()` refuses a file number, which broke the terminal
+    reader in test_v2fleet_r5_falsifiers.py while its tests still passed.
+
+    Only what THIS test opened: a module-wide fixture's stays open.
+    """
+    from mcp_hub import server
+
+    before = set(getattr(server._local, "conns", {}))
+    yield
+    conns = getattr(server._local, "conns", {})
+    for key in set(conns) - before:
+        conns.pop(key).close()
