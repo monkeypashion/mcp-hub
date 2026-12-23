@@ -34,10 +34,12 @@ import os
 import pathlib
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -935,6 +937,17 @@ def _offline_nag_marker(agent_name: str) -> pathlib.Path:
     return _state_dir() / f"offline-nag.{safe}"
 
 
+def _refused_read_marker(agent_name: str) -> pathlib.Path:
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in agent_name)
+    return _state_dir() / f"refused-read.{safe}"
+
+
+def _is_refusal(text: str) -> bool:
+    """The hub refused this read. Structural: a rendered inbox always opens
+    with a message line, so mail that merely QUOTES a refusal never matches."""
+    return text.lstrip().startswith("REFUSED:")
+
+
 # ---------------------------------------------------------------------------
 # Hook output building
 # ---------------------------------------------------------------------------
@@ -958,6 +971,7 @@ def build_hook_response(
     trace: dict[str, Any] | None = None,
     task_block: str = "",
     tasks_owed: bool = False,
+    refused_notice: str = "",
 ) -> dict[str, Any] | None:
     """Decide whether to emit a hook block and what the reason should be.
 
@@ -1086,6 +1100,7 @@ def build_hook_response(
         and not card_nag
         and not card_notice
         and not tasks_pays
+        and not refused_notice
         and _all_already_delivered(messages_text, broadcasts_text, deferred)
     ):
         if deferred:
@@ -1095,7 +1110,9 @@ def build_hook_response(
     # Loop backstop: never re-block a Stop that's only firing because a prior
     # block fired, when there's nothing new to surface. Guards against any
     # content-less block (rebind nag, card nag, card notice) wedging the
-    # agent in a re-block loop, independent of the online/⚡ fix above. The
+    # agent in a re-block loop, independent of the online/⚡ fix above. A
+    # refused read is one of them: were its once-per-session marker ever
+    # unwritable, this is what still stops the loop. The
     # card nag in particular gets exactly ONE shot per natural Stop: if the
     # agent's nag-response turn still lacks a card, we let it go rather than
     # loop.
@@ -1114,7 +1131,8 @@ def build_hook_response(
     # reason: a re-fired Stop on a held lane is still a lane about to be
     # stopped, until the notice has gone out.
     if not has_content and not offline_pays and not card_nag \
-            and not card_notice and not held_pays and not tasks_pays:
+            and not card_notice and not held_pays and not tasks_pays \
+            and not refused_notice:
         return None
 
     parts: list[str] = []
@@ -1122,6 +1140,10 @@ def build_hook_response(
     if held_notice:
         parts.extend([held_notice, ""])
         t["held_rendered"] = True
+
+    if refused_notice:
+        parts.extend([refused_notice, ""])
+        t["refused_rendered"] = True
 
     if has_content:
         parts.append("📬 Auto-checked at Stop boundary — queued items below:")
@@ -1224,6 +1246,7 @@ def build_hook_response(
     paid = [c for c, on in (("content", fresh), ("spool", deferred_pays),
                             ("held_first", held_pays),
                             ("offline_first", offline_pays),
+                            ("refused_first", bool(refused_notice)),
                             ("tasks", tasks_pays)) if on]
     t["cause"] = ("mixed" if len(paid) > 1 else paid[0] if paid
                   else "content")
@@ -5642,6 +5665,34 @@ def stop_hook_command(args: argparse.Namespace) -> int:
     finally:
         _TASK_READ.reset(task_token)
 
+    # A REFUSED read is an error, never mail: nothing was read or marked, and
+    # the same answer comes back at every Stop until the lane presents its
+    # key. Said once per session, then recorded and logged only.
+    refusal = next((t.strip() for t in (messages_text, broadcasts_text)
+                    if _is_refusal(t)), "")
+    refused_marker = _refused_read_marker(name)
+    refused_notice = ""
+    if refusal:
+        if _is_refusal(messages_text):
+            messages_text = ""
+        if _is_refusal(broadcasts_text):
+            broadcasts_text = ""
+        print(f"[mcp-hub stop-hook] inbox read refused: {refusal}",
+              file=sys.stderr)
+        try:
+            told = refused_marker.read_text(encoding="utf-8") == session_id
+        except OSError:
+            told = False
+        if not told:
+            refused_notice = (
+                "⚠️ The hub would not let this lane's Stop hook read its "
+                "inbox, so queued messages are NOT being shown. None is "
+                "lost: they stay unread until the key is fixed. Said once "
+                f"per session.\n{refusal}\nIf `mcp-hub agent-key ensure` "
+                "says the name already holds a key, the key file is lost and "
+                "only the operator can reset it: tell them."
+            )
+
     task_block = ""
     task_shown: list[str] = []
     task_pays: list[str] = []
@@ -5705,10 +5756,11 @@ def stop_hook_command(args: argparse.Namespace) -> int:
         trace=trace,
         task_block=task_block,
         tasks_owed=tasks_owed,
+        refused_notice=refused_notice,
     )
 
     if response is None:
-        _record(False, False, trace)
+        _record(False, bool(refusal), trace)
         return 0  # No block — Stop proceeds normally
 
     print(json.dumps(_stop_output_shape(name, response)))
@@ -5722,11 +5774,17 @@ def stop_hook_command(args: argparse.Namespace) -> int:
             marker.write_text(session_id, encoding="utf-8")
         except OSError:
             pass
+    if trace.get("refused_rendered"):
+        try:
+            refused_marker.parent.mkdir(parents=True, exist_ok=True)
+            refused_marker.write_text(session_id, encoding="utf-8")
+        except OSError:
+            pass
     if trace.get("tasks_rendered"):
         _mark_task_block(name, session_id, task_shown, task_pays)
     if inbox_items:
         lane_inbox.clear([p for p, _t in inbox_items])
-    _record(True, False, trace)
+    _record(True, bool(refusal), trace)
     return 0
 
 
@@ -5819,12 +5877,64 @@ def session_start_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pending_key_file(path: pathlib.Path) -> pathlib.Path:
+    """The key this machine has offered the hub and has no answer for yet."""
+    return path.with_suffix(".pending")
+
+
+def _read_well_formed_key(path: pathlib.Path) -> str:
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return key if _WELL_FORMED_KEY.fullmatch(key) else ""
+
+
+def _write_key_file(path: pathlib.Path, key: str, *, keep: bool) -> None:
+    """Put `key` at `path`, 0600 and whole or not at all, synced to disk.
+    `keep`: a file already there wins (two session starts share one key)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:   # mkstemp is 0600
+            fh.write(key)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if keep:
+            with contextlib.suppress(FileExistsError):
+                os.link(tmp, path)
+        else:
+            os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def _offer_key(pending: pathlib.Path) -> str:
+    """The key to offer: the one already waiting for an answer, else a new
+    one, on disk before this returns."""
+    key = _read_well_formed_key(pending)
+    if key:
+        return key
+    pending.unlink(missing_ok=True)   # unusable, so never accepted by a hub
+    _write_key_file(pending, secrets.token_hex(32), keep=True)
+    key = _read_well_formed_key(pending)
+    if not key:
+        raise OSError(f"{pending} could not be written")
+    return key
+
+
 async def _claim_agent_key(hub_url: str, name: str) -> str:
+    """Offer the hub this name's pending key, in the header (an argument is
+    in every tool-call log), and return the hub's answer."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
+    path = _agent_key_file(name)
+    key = _read_well_formed_key(_pending_key_file(path)) if path else ""
     async with streamablehttp_client(
-        _ephemeral_hub_url(hub_url), timeout=10
+        _ephemeral_hub_url(hub_url), timeout=10,
+        headers={AGENT_KEY_HEADER: key} if key else None,
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -5993,11 +6103,13 @@ def _agent_key_header_action(args: argparse.Namespace) -> int:
 
 
 def agent_key_command(args: argparse.Namespace) -> int:
-    """`agent-key ensure`: hold this lane's hub-minted key (MH-H1).
+    """`agent-key ensure`: hold this lane's key (MH-H1).
     `agent-key header`: print it as a headers JSON object (headersHelper).
 
-    The key is returned by the hub exactly once, so it is PERSISTED (0600)
-    BEFORE anything else happens to it, and it is never printed by ensure.
+    The key is made HERE and saved (0600, `<name>.pending`) BEFORE the hub is
+    asked, so an answer that never arrives costs nothing: the next ensure
+    offers the same key and the hub says yes again. It becomes `<name>.key`
+    only once the hub has said it holds that key. Never printed by ensure.
     """
     if args.action == "header":
         # A headersHelper runs in the lane's folder with no hook payload on
@@ -6016,29 +6128,46 @@ def agent_key_command(args: argparse.Namespace) -> int:
               f"held for a plain lane name ([a-z0-9_-], no leading '-')",
               file=sys.stderr)
         return 1
-    if path.exists() and not args.force:
+    pending = _pending_key_file(path)
+    # A pending key beside a held one is a --force whose answer was lost: the
+    # hub may hold the new key, so it is finished, not read as "held".
+    had_key = path.exists()
+    if had_key and not args.force and not pending.exists():
         print(f"agent key for {name}: held ({path})")
         return 0
     try:
+        key = _offer_key(pending)
+    except OSError as exc:
+        print(f"[mcp-hub agent-key] {name}: no key could be saved, so the hub "
+              f"was not asked: {exc!r}", file=sys.stderr)
+        return 1
+    try:
         out = asyncio.run(_claim_agent_key(args.hub_url, name))
     except Exception as exc:  # noqa: BLE001 — a hook must never block a lane
-        print(f"[mcp-hub agent-key] hub unreachable: {exc!r}", file=sys.stderr)
+        print(f"[mcp-hub agent-key] hub unreachable: {exc!r} (the key it was "
+              f"offered is kept, and offered again next time)", file=sys.stderr)
         return 0
     m = re.search(r"AGENT-KEY: ([0-9a-f]{64})", out)
-    if not m:
+    if m:
+        key = m.group(1)   # a hub that ignores the offer and minted its own
+    accepted = re.search(r"AGENT-KEY-HELD: ([0-9a-f]{64})", out)
+    if not m and not (accepted and accepted.group(1)
+                      == hashlib.sha256(key.encode()).hexdigest()):
+        if out.startswith("REFUSED:"):
+            pending.unlink(missing_ok=True)   # the hub does not hold it
+        if not had_key and path.exists():
+            # Another session start finished while this one was asking.
+            print(f"agent key for {name}: held ({path})")
+            return 0
         if "agent keys are off" in out:
             # The hub issues no keys yet. Silent: this runs at every session
             # start, and "off" is the normal state until it is switched on.
             return 0
         print(f"[mcp-hub agent-key] {name}: {out}", file=sys.stderr)
         return 1
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(m.group(1))
-    os.replace(tmp, path)   # persisted BEFORE anything is printed
-    digest = hashlib.sha256(m.group(1).encode()).hexdigest()[:12]
+    _write_key_file(path, key, keep=False)   # BEFORE anything is printed
+    pending.unlink(missing_ok=True)
+    digest = hashlib.sha256(key.encode()).hexdigest()[:12]
     print(f"agent key for {name}: minted, written to {path} "
           f"(mode 0600, sha256 {digest})")
     return 0

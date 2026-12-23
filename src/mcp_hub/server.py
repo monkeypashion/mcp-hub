@@ -2270,21 +2270,23 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                                 "key-tagged transport will not be bound", name,
                             )
                             continue
-                    # Step 8 (F64): a LIVE, deliverable binding of a keyed
-                    # name moves only to a transport carrying the name's
-                    # key. ?agent= alone is typed by whoever opens the
-                    # stream, armed or not.
-                    if current is not None and _can_deliver_push(current):
-                        held = conn.execute(
-                            "SELECT key_hash FROM agent_keys WHERE name = ?",
-                            (name,),
-                        ).fetchone()
-                        t_hash = getattr(transport, _URL_KEYHASH_ATTR, "")
-                        if (held is not None and _agent_key_mode() != "off"
-                                and not (t_hash and secrets.compare_digest(
-                                    t_hash.encode(),
-                                    held["key_hash"].encode()))):
-                            continue
+                    # Step 8 (F64) and roadmap item 7: a keyed name's live
+                    # seat, and an armed name's empty one, go only to a
+                    # transport carrying the name's key. ?agent= alone is
+                    # typed by whoever opens the stream.
+                    held = conn.execute(
+                        "SELECT key_hash, armed_at FROM agent_keys "
+                        "WHERE name = ?", (name,),
+                    ).fetchone()
+                    t_hash = getattr(transport, _URL_KEYHASH_ATTR, "")
+                    if (held is not None and _agent_key_mode() != "off"
+                            and (held["armed_at"] or (
+                                current is not None
+                                and _can_deliver_push(current)))
+                            and not (t_hash and secrets.compare_digest(
+                                t_hash.encode(),
+                                held["key_hash"].encode()))):
+                        continue
                     was_bound = current is not None
                     registry.bind(name, session, source="url")
                     conn.execute(
@@ -2432,7 +2434,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
     # does about a SPEAKER it cannot prove (MH-H1), not whether one lane may
     # read or change another. Arming exists so a lane is never locked out by
     # its own hook, and none of the three doors depends on it: the lane's
-    # own session is bound, and its hook holds the key. An UNKEYED name keeps
+    # own session is bound, and its hook holds the key. Door 1 is itself
+    # behind 2 and 3 for an armed name, live or offline (roadmap item 7), and
+    # for any keyed name while its seat is live (F64). An UNKEYED name keeps
     # today's behaviour: that is the stated residual, closed by the rollout.
     def _name_keyed(name: str) -> bool:
         if _agent_key_mode() == "off":
@@ -2491,6 +2495,14 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             return False
         return _name_keyed(name)
 
+    def _name_armed(name: str) -> bool:
+        """True once the lane has registered with its key: its connection is
+        proven to carry it, so asking for it cannot lock the lane out."""
+        return _get_db(db_path).execute(
+            "SELECT 1 FROM agent_keys WHERE name = ? AND armed_at IS NOT NULL",
+            (name,)
+        ).fetchone() is not None
+
     def _seat_is_live(ctx: Context | None, name: str) -> bool:
         """True when `name` is bound to a session OTHER than the caller's and
         that session can still be pushed to right now."""
@@ -2500,40 +2512,56 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
 
     _SEAT_NOTICE = (
         "⚠ a session tried to register as you while yours was live; "
-        "refused. Your session kept the binding. If that was you restarting "
-        "without your key, the new session binds once this one is gone."
+        "refused. Your session kept the binding. If that was you restarting, "
+        "the new session needs your key: run `mcp-hub agent-key ensure` and "
+        "`mcp-hub rebind-url` in the lane's folder, then reconnect it."
+    )
+    _EMPTY_SEAT_NOTICE = (
+        "⚠ a session tried to register as you while you were offline, without "
+        "your key; refused, and it read nothing. If that was you restarting, "
+        "run `mcp-hub agent-key ensure` and `mcp-hub rebind-url` in the "
+        "lane's folder, then reconnect."
     )
 
-    def _live_seat_refusal(ctx: Context | None, name: str) -> str:
-        """Step 8 (F64): register() never takes a keyed name's LIVE seat
-        without the name's key or the verified operator. One low-priority
-        notice tells the lane (never two unread at once)."""
-        if not _rule_applies(ctx, name) or not _seat_is_live(ctx, name):
+    def _seat_refusal(ctx: Context | None, name: str) -> str:
+        """register() never takes a keyed name's LIVE seat (step 8, F64), nor
+        an ARMED name's EMPTY one (roadmap item 7), without the name's key or
+        the verified operator; the session already bound to it registers
+        again freely. One low-priority notice tells the lane (never two
+        unread of a kind)."""
+        if not _rule_applies(ctx, name) or _proven_owner(ctx, name):
             return ""
-        if _proven_owner(ctx, name) in ("key", "operator"):
+        live = _seat_is_live(ctx, name)
+        if not live and not _name_armed(name):
             return ""
+        notice = _SEAT_NOTICE if live else _EMPTY_SEAT_NOTICE
         conn = _get_db(db_path)
         req = _http_request(ctx)
         peer = str(getattr(getattr(req, "client", None), "host", "") or "")
         _note_key_event(conn, name, "register", "refused",
-                        "live seat, no key" + (f" from {peer}" if peer else ""))
+                        ("live" if live else "empty") + " seat, no key"
+                        + (f" from {peer}" if peer else ""))
         if conn.execute(
             "SELECT 1 FROM messages WHERE to_agent = ? AND from_agent = 'hub'"
-            " AND read = 0 AND body = ?", (name, _SEAT_NOTICE),
+            " AND read = 0 AND body = ?", (name, notice),
         ).fetchone() is None:
             conn.execute(
                 "INSERT INTO messages (ts, from_agent, to_agent, body,"
                 " priority, attribution) VALUES (?, 'hub', ?, ?, 'low', "
-                "'hub-authored')", (time.time(), name, _SEAT_NOTICE),
+                "'hub-authored')", (time.time(), name, notice),
             )
             conn.commit()
         return (
-            f"REFUSED: '{name}' is held by a live session, and this register "
-            f"did not present the name's key ({AGENT_KEY_HEADER}) or the "
-            "operator token. Nothing was bound and the live session keeps "
-            "its seat; it has been told. If you just restarted, your old "
-            "session is still attached: your next tool call binds once it is "
-            "gone. A restart carrying the lane's key binds at once."
+            f"REFUSED: '{name}' holds an agent key, and this register did not "
+            f"present it ({AGENT_KEY_HEADER}) or the operator token. Nothing "
+            "was bound, read or marked"
+            + ("; a live session keeps its seat, and it has been told. If you "
+               "just restarted, your old session is still attached. "
+               if live else "; the lane is offline and has been left a note. ")
+            + "If this IS the lane, in its folder run `mcp-hub agent-key "
+            "ensure`, then `mcp-hub rebind-url`, then reconnect the hub "
+            "(`/mcp`): a connection carrying the key binds at once. A lost "
+            "key is reset by the operator (`reset_agent_key`)."
         )
 
     def _owner_refusal(ctx: Context | None, name: str, action: str) -> str:
@@ -2552,8 +2580,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             "bound session, did not present this name's key "
             f"({AGENT_KEY_HEADER}) and is not the verified operator. Nothing "
             "was read, marked or changed. The lane's own session gets through "
-            f"by calling register(name='{name}') first; its hooks present "
-            "this name's key (`mcp-hub agent-key ensure` on the machine that "
+            f"by calling register(name='{name}') first, on a connection "
+            "that carries this name's key (`mcp-hub agent-key ensure`, then "
+            "`mcp-hub rebind-url`, in the lane's folder on the machine that "
             "owns the name)."
         )
 
@@ -2802,11 +2831,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             return
         if _key_gate(ctx, name, "touch")[1]:
             return
-        # Step 8 (F64): a tool call never moves a keyed name's LIVE seat
-        # without the name's key. It binds nothing and the call still runs.
-        if (_rule_applies(ctx, name) and _seat_is_live(ctx, name)
-                and _proven_owner(ctx, name) != "key"):
-            logger.info("touch_session: kept %s's live seat (caller presented "
+        # Step 8 (F64) and roadmap item 7: a tool call never takes a keyed
+        # name's live seat, nor an armed name's empty one, without the
+        # name's key. It binds nothing and the call still runs. The operator
+        # token does not bind here: a console acting for a lane is not that
+        # lane's session.
+        if (_rule_applies(ctx, name)
+                and _proven_owner(ctx, name) not in ("bound", "key")
+                and (_seat_is_live(ctx, name) or _name_armed(name))):
+            logger.info("touch_session: did not bind %s (caller presented "
                         "no key)", name)
             return
         conn = _get_db(db_path)
@@ -3329,7 +3362,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         key_grade, key_refusal = _key_gate(ctx, name, "register")
         if key_refusal:
             return key_refusal
-        seat_refusal = _live_seat_refusal(ctx, name)
+        seat_refusal = _seat_refusal(ctx, name)
         if seat_refusal:
             return seat_refusal
         now = time.time()
@@ -3433,11 +3466,12 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # clientInfo.name ever changes, a gated touch_session degrades to
         # today's survivable state, but a gated register() would silently
         # unbind the entire fleet. That is parked #17, refused three times.
-        # The one gate register() does carry (_live_seat_refusal, above,
-        # step 8) reads nothing the client asserts: whether the binding it
-        # would replace is LIVE, and whether the caller proved the name by
-        # its key or the operator token. A dead binding is replaced exactly
-        # as before, so an ordinary restart is never refused.
+        # The one gate register() does carry (_seat_refusal, above) reads
+        # nothing the client asserts: whether the name is armed or its
+        # seat live, and whether the caller proved it by its key, the
+        # operator token or a binding it already holds. A name that never
+        # armed is bound to an empty seat exactly as before; an armed lane's
+        # restart carries its key and is never refused.
         if ctx is not None:
             # W1.3 C4 — VISIBILITY, not prevention (prevention needs
             # per-agent credentials, a named deferred decision). Ordinary
@@ -6943,12 +6977,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
     @mcp.tool()
     def claim_agent_key(name: str, ctx: Context | None = None) -> str:
         """CLI ONLY (`mcp-hub agent-key ensure`); never call this from a
-        session. Mint this agent name's key, once (MH-H1).
+        session. Record this agent name's key, once (MH-H1).
 
         The first claim for a name wins (trust on first use); the hub keeps
-        only the sha256 and returns the key exactly once. A second claim is
-        refused and recorded as a claim conflict, which is how a squatted
-        name surfaces before enforcement is switched on.
+        only the sha256. The caller sends the key it has already saved, in
+        its key header, and the same key again is the same answer, so a lost
+        answer costs nothing. A caller that sends none is minted one, shown
+        exactly once. Any other second claim is refused and recorded as a
+        claim conflict, which is how a squatted name surfaces before
+        enforcement is switched on.
         """
         if ctx is not None and is_interactive_client(ctx.session):
             return (
@@ -6969,12 +7006,28 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 f"REFUSED: '{name}' is an operator name; its authority is the "
                 f"operator token ({OPERATOR_TOKEN_ENV}), not an agent key."
             )
+        offered = _presented_header(ctx, AGENT_KEY_HEADER)
+        if offered and not re.fullmatch(r"[0-9a-f]{64}", offered):
+            return (
+                "REFUSED: the key sent with this claim is not 64 lowercase "
+                "hex characters. Nothing was stored."
+            )
+        key = offered or secrets.token_hex(32)
+        key_hash = _agent_key_hash(key)
+        accepted = (
+            f"AGENT-KEY-HELD: {key_hash}\n"
+            f"The hub holds the key you sent for '{name}' (its sha256 is "
+            f"above). Present it as {AGENT_KEY_HEADER}."
+        )
         conn = _get_db(db_path)
         req = _http_request(ctx) if ctx is not None else None
         peer = str(getattr(getattr(req, "client", None), "host", "") or "")
-        if conn.execute(
-            "SELECT 1 FROM agent_keys WHERE name = ?", (name,)
-        ).fetchone():
+        held = conn.execute(
+            "SELECT key_hash FROM agent_keys WHERE name = ?", (name,)
+        ).fetchone()
+        if held and offered and secrets.compare_digest(held[0], key_hash):
+            return accepted   # the first answer was lost; nothing changes
+        if held:
             _note_key_event(conn, name, "claim", "claim-conflict",
                             f"second claim from {peer or 'local'}")
             return (
@@ -6984,18 +7037,26 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 "never claimed it, the name was claimed by someone else: tell "
                 "the operator."
             )
+        if offered and conn.execute(
+            "SELECT 1 FROM agent_keys WHERE key_hash = ?", (key_hash,)
+        ).fetchone():
+            return (
+                f"REFUSED: the key sent for '{name}' is already another "
+                "name's. One key, one name. Nothing was stored."
+            )
         existed = conn.execute(
             "SELECT 1 FROM agents WHERE name = ?", (name,)
         ).fetchone() is not None
-        key = secrets.token_hex(32)
         conn.execute(
             "INSERT INTO agent_keys (name, key_hash, created, name_existed,"
             " claim_peer) VALUES (?, ?, ?, ?, ?)",
-            (name, _agent_key_hash(key), time.time(), int(existed), peer),
+            (name, key_hash, time.time(), int(existed), peer),
         )
         conn.commit()
         logger.info("agent-key claimed: %s (existed=%s, peer=%s)",
                     name, existed, peer or "local")
+        if offered:
+            return accepted
         return (
             f"AGENT-KEY: {key}\n"
             f"Minted for '{name}'. Shown once and never again: persist it "
