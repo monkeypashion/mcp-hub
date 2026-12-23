@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,27 @@ from typing import Any
 # is stopped ten minutes after the ask rather than ten minutes after somebody
 # noticed. See `hard_stop_due`.
 HARD_STOP_AFTER_SECONDS = 600.0
+
+
+# v2-fleet step 8 (F67): a lane name becomes a FILE NAME in every builder
+# below, and the name can come from a committed repo file (a folder marker).
+# "../../.claude/settings" once deleted ~/.claude/settings.json through
+# clear_boundary. A name that is not a plain lane name names no lane: it
+# reads as not held, and nothing is written or deleted for it. Same rule as
+# cli._PLAIN_LANE_NAME, anchored (fullmatch), so a plain PREFIX never passes.
+_PLAIN_LANE_NAME = re.compile(r"[a-z0-9_][a-z0-9_-]*")
+
+
+def is_plain_lane_name(agent: object) -> bool:
+    return isinstance(agent, str) and bool(_PLAIN_LANE_NAME.fullmatch(agent))
+
+
+def _lane_file(folder: Path, agent: str) -> Path:
+    """`<folder>/<agent>.json`, or ValueError for a name that is not plain.
+    Every caller already treats an exception as "nothing there"."""
+    if not is_plain_lane_name(agent):
+        raise ValueError(f"not a plain lane name: {agent!r}")
+    return folder / f"{agent}.json"
 
 
 def held_lanes_path() -> Path:
@@ -61,6 +83,8 @@ def held_entry(agent: str, now: float | None = None) -> dict[str, Any] | None:
     written.
     """
     now = time.time() if now is None else now
+    if not is_plain_lane_name(agent):
+        return None
     try:
         raw = json.loads(held_lanes_path().read_text(encoding="utf-8"))
         entry = (raw.get("held") or {}).get(agent)
@@ -82,9 +106,8 @@ def stamp_boundary(agent: str, now: float | None = None) -> bool:
     """
     now = time.time() if now is None else now
     try:
-        d = boundary_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        target = d / f"{agent}.json"
+        target = _lane_file(boundary_dir(), agent)
+        target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             return True
         tmp = target.with_suffix(".tmp")
@@ -98,7 +121,7 @@ def stamp_boundary(agent: str, now: float | None = None) -> bool:
 
 def boundary_reached_at(agent: str) -> float | None:
     try:
-        raw = json.loads((boundary_dir() / f"{agent}.json").read_text("utf-8"))
+        raw = json.loads(_lane_file(boundary_dir(), agent).read_text("utf-8"))
         return float(raw.get("reached_at") or 0) or None
     except Exception:  # noqa: BLE001
         return None
@@ -112,7 +135,7 @@ def clear_boundary(agent: str) -> None:
     that exists to prevent exactly that.
     """
     try:
-        (boundary_dir() / f"{agent}.json").unlink(missing_ok=True)
+        _lane_file(boundary_dir(), agent).unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         pass
 
@@ -197,7 +220,7 @@ def _state_dir() -> Path:
 
 
 def notice_marker_path(agent: str) -> Path:
-    return _state_dir() / "hold-notice" / f"{agent}.json"
+    return _lane_file(_state_dir() / "hold-notice", agent)
 
 
 def notice_delivered(agent: str, entry: dict[str, Any]) -> bool:
@@ -257,7 +280,7 @@ DEFERRAL_TTL_SECONDS = 600.0
 def deferral_path(agent: str) -> Path:
     """`$MCP_HUB_STATE_DIR/hold-deferred/<lane>.json` — squad writes the same
     name with the roster's spelling of the lane."""
-    return _state_dir() / "hold-deferred" / f"{agent}.json"
+    return _lane_file(_state_dir() / "hold-deferred", agent)
 
 
 def record_deferral(agent: str, *, until: float, owner: str,
@@ -284,8 +307,8 @@ def deferred(agent: str, now: float | None = None) -> bool:
     carrying neither falls back to its file's mtime, so a writer that only
     touches the file still gets a deadline rather than a forever."""
     now = time.time() if now is None else now
-    path = deferral_path(agent)
     try:
+        path = deferral_path(agent)
         raw = json.loads(path.read_text("utf-8"))
         if not isinstance(raw, dict):
             return False

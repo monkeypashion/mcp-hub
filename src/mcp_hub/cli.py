@@ -5437,10 +5437,34 @@ def _discover_agent_from_marker(cwd: str | None) -> tuple[str | None, str | None
         return None, None
     name = data.get("name")
     project = data.get("project")
+    # v2-fleet step 8 (F67): the marker is a committed file, so its name is
+    # free text, and the hooks build file paths from a lane name. A name
+    # that is not a plain lane name names NO lane: the folder is not a hub
+    # agent, exactly as with no marker at all. A marker with no name field
+    # (or a non-string one) still reads as today: no name, its project.
+    if isinstance(name, str) and not _PLAIN_LANE_NAME.fullmatch(name):
+        return None, None
     return (
-        name if isinstance(name, str) and name else None,
+        name if isinstance(name, str) else None,
         project if isinstance(project, str) and project else None,
     )
+
+
+def _marker_name_not_plain(cwd: str | None) -> str | None:
+    """The marker's name when it is a string that is NOT a plain lane name,
+    else None. For the key header's log line only (r18 D1 b: "not plain"),
+    so a refused marker says why; it names no lane and builds no path."""
+    if not cwd:
+        return None
+    try:
+        data = json.loads(
+            (pathlib.Path(cwd) / AGENT_MARKER_PATH).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - same reader rule as F56
+        return None
+    name = data.get("name") if isinstance(data, dict) else None
+    if isinstance(name, str) and not _PLAIN_LANE_NAME.fullmatch(name):
+        return name
+    return None
 
 
 def _resolve_agent_identity(
@@ -5930,6 +5954,14 @@ def _agent_key_header_action(args: argparse.Namespace) -> int:
             if name is None:
                 name, _project = _discover_agent_from_marker(cwd)
                 source = "marker" if name is not None else "none"
+                if name is None:
+                    raw = _marker_name_not_plain(cwd)
+                    if raw is not None:
+                        # Step 8 (F67): refused by discovery; logged as such.
+                        source = "marker"
+                        line["name"] = raw.encode(
+                            "unicode_escape").decode("ascii")[:64]
+                        line["reason"] = "not plain"
         line["source"] = source
         if name is not None:
             # A not-plain name is free text: escaped, and cut to 64 characters.

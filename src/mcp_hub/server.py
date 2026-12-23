@@ -2270,6 +2270,21 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                                 "key-tagged transport will not be bound", name,
                             )
                             continue
+                    # Step 8 (F64): a LIVE, deliverable binding of a keyed
+                    # name moves only to a transport carrying the name's
+                    # key. ?agent= alone is typed by whoever opens the
+                    # stream, armed or not.
+                    if current is not None and _can_deliver_push(current):
+                        held = conn.execute(
+                            "SELECT key_hash FROM agent_keys WHERE name = ?",
+                            (name,),
+                        ).fetchone()
+                        t_hash = getattr(transport, _URL_KEYHASH_ATTR, "")
+                        if (held is not None and _agent_key_mode() != "off"
+                                and not (t_hash and secrets.compare_digest(
+                                    t_hash.encode(),
+                                    held["key_hash"].encode()))):
+                            continue
                     was_bound = current is not None
                     registry.bind(name, session, source="url")
                     conn.execute(
@@ -2408,6 +2423,153 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
     mcp._mcp_server._hub_key_holder = _key_holder  # type: ignore[attr-defined]
     mcp._mcp_server._hub_key_mismatch = _key_mismatch  # type: ignore[attr-defined]
 
+    # v2-fleet step 8, THE RULE. A KEYED name (an agent_keys row, while
+    # MCP_HUB_AGENT_KEYS is not off) is served, or acted for, only by
+    #   (1) the session bound to it,
+    #   (2) a request presenting its key, or
+    #   (3) the verified operator (the operator token header).
+    # Armed or not, in observe as in enforce: the mode decides what the hub
+    # does about a SPEAKER it cannot prove (MH-H1), not whether one lane may
+    # read or change another. Arming exists so a lane is never locked out by
+    # its own hook, and none of the three doors depends on it: the lane's
+    # own session is bound, and its hook holds the key. An UNKEYED name keeps
+    # today's behaviour: that is the stated residual, closed by the rollout.
+    def _name_keyed(name: str) -> bool:
+        if _agent_key_mode() == "off":
+            return False
+        return _get_db(db_path).execute(
+            "SELECT 1 FROM agent_keys WHERE name = ?", (name,)
+        ).fetchone() is not None
+
+    def _proven_owner(ctx: Context | None, name: str) -> str:
+        """Which door proves this caller IS `name`: 'bound', 'operator' or
+        'key'; "" for none. Reads only, writes nothing."""
+        try:
+            if name in registry.names_for_session(ctx.session):
+                return "bound"
+        except Exception:  # noqa: BLE001
+            pass
+        expected = _operator_token_configured()
+        presented_op = _presented_operator_token(ctx)
+        if expected and presented_op and secrets.compare_digest(
+            presented_op, expected
+        ):
+            return "operator"
+        presented = _presented_header(ctx, AGENT_KEY_HEADER)
+        if presented:
+            row = _get_db(db_path).execute(
+                "SELECT key_hash FROM agent_keys WHERE name = ?", (name,)
+            ).fetchone()
+            if row is not None and secrets.compare_digest(
+                _agent_key_hash(presented).encode(), row["key_hash"].encode()
+            ):
+                return "key"
+        return ""
+
+    def _proven_viewers(ctx: Context | None, name: str) -> list[str]:
+        """The identities other than `name` this caller PROVES: the names its
+        session is bound to, else the one name holding the key it presents.
+        Never a name the caller merely asserts in an argument."""
+        try:
+            bound = sorted(n for n in registry.names_for_session(ctx.session)
+                           if n != name)
+        except Exception:  # noqa: BLE001
+            bound = []
+        if bound:
+            return bound
+        presented = _presented_header(ctx, AGENT_KEY_HEADER)
+        if presented:
+            holder = _key_holder(_agent_key_hash(presented))
+            if holder and holder != name:
+                return [holder]
+        return []
+
+    def _rule_applies(ctx: Context | None, name: str) -> bool:
+        """True when THE RULE governs this call: an HTTP request (stdio and
+        in-process calls are local trust) naming a keyed name."""
+        if ctx is None or _http_request(ctx) is None:
+            return False
+        return _name_keyed(name)
+
+    def _seat_is_live(ctx: Context | None, name: str) -> bool:
+        """True when `name` is bound to a session OTHER than the caller's and
+        that session can still be pushed to right now."""
+        current = registry.get(name)
+        return (current is not None and current is not ctx.session
+                and _can_deliver_push(current))
+
+    _SEAT_NOTICE = (
+        "⚠ a session tried to register as you while yours was live; "
+        "refused. Your session kept the binding. If that was you restarting "
+        "without your key, the new session binds once this one is gone."
+    )
+
+    def _live_seat_refusal(ctx: Context | None, name: str) -> str:
+        """Step 8 (F64): register() never takes a keyed name's LIVE seat
+        without the name's key or the verified operator. One low-priority
+        notice tells the lane (never two unread at once)."""
+        if not _rule_applies(ctx, name) or not _seat_is_live(ctx, name):
+            return ""
+        if _proven_owner(ctx, name) in ("key", "operator"):
+            return ""
+        conn = _get_db(db_path)
+        req = _http_request(ctx)
+        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
+        _note_key_event(conn, name, "register", "refused",
+                        "live seat, no key" + (f" from {peer}" if peer else ""))
+        if conn.execute(
+            "SELECT 1 FROM messages WHERE to_agent = ? AND from_agent = 'hub'"
+            " AND read = 0 AND body = ?", (name, _SEAT_NOTICE),
+        ).fetchone() is None:
+            conn.execute(
+                "INSERT INTO messages (ts, from_agent, to_agent, body,"
+                " priority, attribution) VALUES (?, 'hub', ?, ?, 'low', "
+                "'hub-authored')", (time.time(), name, _SEAT_NOTICE),
+            )
+            conn.commit()
+        return (
+            f"REFUSED: '{name}' is held by a live session, and this register "
+            f"did not present the name's key ({AGENT_KEY_HEADER}) or the "
+            "operator token. Nothing was bound and the live session keeps "
+            "its seat; it has been told. If you just restarted, your old "
+            "session is still attached: your next tool call binds once it is "
+            "gone. A restart carrying the lane's key binds at once."
+        )
+
+    def _owner_refusal(ctx: Context | None, name: str, action: str) -> str:
+        """"" when THE RULE lets this call act for `name`; otherwise the
+        refusal, after one agent_key_events row under the verb's own name."""
+        if not _rule_applies(ctx, name) or _proven_owner(ctx, name):
+            return ""
+        req = _http_request(ctx)
+        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
+        presented = bool(_presented_header(ctx, AGENT_KEY_HEADER))
+        why = ("a key that is not this name's" if presented else "no key") + (
+            f" from {peer}" if peer else "")
+        _note_key_event(_get_db(db_path), name, action, "refused", why)
+        return (
+            f"REFUSED: '{name}' holds an agent key, and this call is not its "
+            "bound session, did not present this name's key "
+            f"({AGENT_KEY_HEADER}) and is not the verified operator. Nothing "
+            "was read, marked or changed. The lane's own session gets through "
+            f"by calling register(name='{name}') first; its hooks present "
+            "this name's key (`mcp-hub agent-key ensure` on the machine that "
+            "owns the name)."
+        )
+
+    def _operator_wakes(ctx: Context | None, grade: str,
+                        from_agent: str) -> bool:
+        """Step 8 (F65): who skips wake-batching because of WHO sent it.
+        Over the network, only the verified operator (the grade the token
+        header earns); a name alone, with or without a token configured, is
+        batched like any lane. A call carrying no network request at all
+        (stdio, in-process) is local trust, as THE RULE scopes it, and keeps
+        rule 2a by name: nobody remote can reach that path."""
+        if grade == "operator-verified":
+            return True
+        local = ctx is None or _http_request(ctx) is None
+        return local and from_agent in _OPERATOR_SENDERS
+
     def _attribution(ctx: Context | None, from_agent: str) -> tuple[str, str]:
         """Verify-when-bound (item 34, fo's accidental impersonation): the
         transport's own binding is the one identity signal that is not
@@ -2463,6 +2625,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         READS an inbox, and the operator token governs who SENDS as one."""
         if ctx is None:
             return ""
+        # Step 8: a keyed inbox is read only through one of THE RULE's three
+        # doors. Checked before anything is read or marked.
+        owner_refusal = _owner_refusal(ctx, agent_name, "read")
+        if owner_refusal:
+            return owner_refusal
         _grade, key_refusal = _key_gate(ctx, agent_name, "read")
         if key_refusal:
             return key_refusal
@@ -2634,6 +2801,13 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             _log_bind_diagnostic("touch_session-skipped", name, ctx.session)
             return
         if _key_gate(ctx, name, "touch")[1]:
+            return
+        # Step 8 (F64): a tool call never moves a keyed name's LIVE seat
+        # without the name's key. It binds nothing and the call still runs.
+        if (_rule_applies(ctx, name) and _seat_is_live(ctx, name)
+                and _proven_owner(ctx, name) != "key"):
+            logger.info("touch_session: kept %s's live seat (caller presented "
+                        "no key)", name)
             return
         conn = _get_db(db_path)
         row = conn.execute(
@@ -3155,6 +3329,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         key_grade, key_refusal = _key_gate(ctx, name, "register")
         if key_refusal:
             return key_refusal
+        seat_refusal = _live_seat_refusal(ctx, name)
+        if seat_refusal:
+            return seat_refusal
         now = time.time()
         conn = _get_db(db_path)
 
@@ -3250,14 +3427,17 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # Bind the current MCP session so we can push channel notifications.
         # Re-registering from a new session replaces the old binding atomically.
         #
-        # DELIBERATELY UNGATED — do not add is_interactive_client (or any
+        # NO CLIENT-ASSERTED GATE — do not add is_interactive_client (or any
         # client-declared predicate) here. register() is the one binding path
         # that must never depend on a client-asserted string: if
         # clientInfo.name ever changes, a gated touch_session degrades to
         # today's survivable state, but a gated register() would silently
-        # unbind the entire fleet. That is parked #17, refused three times
-        # now; the exposure (an ephemeral/headless session calling register
-        # as an agent) is accepted and kept honest by wake-ack strikes.
+        # unbind the entire fleet. That is parked #17, refused three times.
+        # The one gate register() does carry (_live_seat_refusal, above,
+        # step 8) reads nothing the client asserts: whether the binding it
+        # would replace is LIVE, and whether the caller proved the name by
+        # its key or the operator token. A dead binding is replaced exactly
+        # as before, so an ordinary restart is never refused.
         if ctx is not None:
             # W1.3 C4 — VISIBILITY, not prevention (prevention needs
             # per-agent credentials, a named deferred decision). Ordinary
@@ -3349,6 +3529,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             name: Your agent name.
             bio: Short description of your role, skills, or current focus.
         """
+        # Step 8 (F66): only the lane (its session, its key, the verified
+        # operator) changes its own state.
+        owner_refusal = _owner_refusal(ctx, name, "update_bio")
+        if owner_refusal:
+            return owner_refusal
         conn = _get_db(db_path)
         row = conn.execute("SELECT 1 FROM agents WHERE name = ?", (name,)).fetchone()
         if not row:
@@ -3386,6 +3571,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # unregister. Moving someone else would quietly cut them out of their
         # squads' broadcasts while they went on believing they were listening.
         # Ephemeral/unbound callers unchanged, as everywhere else.
+        # Step 8 (F66): only the lane (its session, its key, the verified
+        # operator) changes its own state.
+        owner_refusal = _owner_refusal(ctx, name, "set_squads")
+        if owner_refusal:
+            return owner_refusal
         _grade, attr_err = _attribution(ctx, name)
         if attr_err:
             return attr_err
@@ -3470,6 +3660,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             squad: Which squad to silence. You must be a member.
             muted: True to silence, False to start hearing it again.
         """
+        # Step 8 (F66): only the lane (its session, its key, the verified
+        # operator) changes its own state.
+        owner_refusal = _owner_refusal(ctx, name, "mute_squad")
+        if owner_refusal:
+            return owner_refusal
         _grade, attr_err = _attribution(ctx, name)
         if attr_err:
             return attr_err
@@ -3594,6 +3789,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # A bound session may only take ITSELF offline (verify-when-bound —
         # unregistering someone else is the destructive form of fo's
         # accidental-inversion class). Ephemeral/unbound callers unchanged.
+        # Step 8 (F66): only the lane (its session, its key, the verified
+        # operator) changes its own state.
+        owner_refusal = _owner_refusal(ctx, name, "unregister")
+        if owner_refusal:
+            return owner_refusal
         _grade, attr_err = _attribution(ctx, name)
         if attr_err:
             return attr_err
@@ -3787,7 +3987,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # lives on in _wake_with_queue, which every non-urgent wake uses so
         # rule 1's ordering holds (a wake never surfaces its trigger ahead
         # of earlier queued messages).
-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
+        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
             if _reply_wakes_author(conn, reply_ref, to):
                 outcome = await _wake_with_queue(conn, to, "reply")
                 if outcome.delivered:
@@ -3999,7 +4199,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # carve-out: when this broadcast REPLIES to something an eligible
         # recipient sent in their last turn, that ONE author is woken
         # immediately — the thread stays fast without waking the squad.
-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
+        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
             woken = ""
             author = ""
             if reply_ref:
@@ -4445,7 +4645,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # subscribers catch up at their next turn. Rule 3 carve-out mirrors
         # broadcast(): a post replying to something a SUBSCRIBED agent said
         # in their last turn wakes that one author immediately.
-        if priority != "urgent" and from_agent not in _OPERATOR_SENDERS:
+        if priority != "urgent" and not _operator_wakes(ctx, grade, from_agent):
             woken = ""
             author = ""
             if reply_ref:
@@ -5653,10 +5853,24 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             agent_or_channel: Agent name or channel name (prefix with # for channels).
             limit: Max messages to return.
         """
+        # Step 8 (F63): a keyed name's history in full is the owner's (THE
+        # RULE's three doors). Another PROVEN identity sees only the messages
+        # between the two of them: it keeps "what did X say to me" and closes
+        # "what is X saying to everyone". A key held by another name is that
+        # name's identity, not a wrong key for this one, so it is never
+        # judged by this name's key verdict and writes no row against it.
+        pair: list[str] | None = None
         if not agent_or_channel.startswith("#"):
-            _grade, key_refusal = _key_gate(ctx, agent_or_channel, "history")
-            if key_refusal:
-                return key_refusal
+            if _rule_applies(ctx, agent_or_channel):
+                if not _proven_owner(ctx, agent_or_channel):
+                    pair = _proven_viewers(ctx, agent_or_channel)
+                    if not pair:
+                        return _owner_refusal(ctx, agent_or_channel, "history")
+            else:
+                _grade, key_refusal = _key_gate(
+                    ctx, agent_or_channel, "history")
+                if key_refusal:
+                    return key_refusal
         conn = _get_db(db_path)
 
         if agent_or_channel.startswith("#"):
@@ -5665,6 +5879,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 """SELECT id, ts, from_agent, body, attribution FROM messages
                    WHERE channel = ? ORDER BY ts DESC LIMIT ?""",
                 (channel, limit),
+            ).fetchall()
+        elif pair is not None:
+            marks = ",".join("?" * len(pair))
+            rows = conn.execute(
+                f"""SELECT id, ts, from_agent, to_agent, channel, body, attribution FROM messages
+                   WHERE (from_agent = ? AND to_agent IN ({marks}))
+                      OR (to_agent = ? AND from_agent IN ({marks}))
+                   ORDER BY ts DESC LIMIT ?""",
+                (agent_or_channel, *pair, agent_or_channel, *pair, limit),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -6291,7 +6514,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
 
     @mcp.tool()
     def focus(
-        agent_name: str, minutes: int = FOCUS_DEFAULT_MINUTES, reason: str = ""
+        agent_name: str, minutes: int = FOCUS_DEFAULT_MINUTES, reason: str = "",
+        ctx: Context | None = None,
     ) -> str:
         """Suppress your own wakes for a while — "do not disturb".
 
@@ -6311,6 +6535,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 focus immediately.
             reason: Optional note shown to anyone who tries to reach you.
         """
+        # Step 8 (F66): only the lane (its session, its key, the verified
+        # operator) changes its own state.
+        owner_refusal = _owner_refusal(ctx, agent_name, "focus")
+        if owner_refusal:
+            return owner_refusal
         conn = _get_db(db_path)
         if not conn.execute(
             "SELECT 1 FROM agents WHERE name = ?", (agent_name,)
