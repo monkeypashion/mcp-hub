@@ -7,9 +7,11 @@ F48's command runs this file, then test_r5_f4_7 itself, then tests/test_v2fleet_
   (A) A SLOW START-UP: with a sitecustomize.py on the child's PYTHONPATH that spends 2.5 s of CPU
       (busy until time.process_time() has advanced 2.5 s) before anything else runs,
       test_r5_f4_7 passes.
-  (B) A BUSY MACHINE (guard): with K processes spinning for the whole run, K twice the CPUs the
-      test may use, test_r5_f4_7 passes; and the fixture bites: a 46-lane load-meter run's wall
-      time under it is at least twice its wall time without it.
+  (B) A BUSY MACHINE (guard): with a sitecustomize.py that keeps the child off the CPU for most
+      of its run, stopping it anywhere in its work for 15 ms at a time as a loaded machine does,
+      test_r5_f4_7 passes; and the stand-in bites: a 46-lane load-meter run's wall time under it
+      is at least twice its wall time without it. (Until 2026-12-22 this started twice as many
+      spinning processes as the machine has CPUs, and slowed every other lane on it.)
   (C) THE BOUND IS KEPT (guard, a source check): test_r5_f4_7 still builds 46 lanes x 100 turns
       with a ledger row every tenth turn, asserts injected_turns 460 for 2026-10-08 and a
       reading of at most 2.0 s.
@@ -33,7 +35,6 @@ import ast
 import json
 import os
 import re
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -58,6 +59,16 @@ for _p in sys.path:
         break
 '''
 
+
+KEPT_WAITING = '''\
+import ctypes, threading
+_held, _free = ctypes.PyDLL(None).usleep, ctypes.CDLL(None).usleep   # PyDLL keeps the GIL asleep
+def _wait():
+    while True:
+        _held(15000)
+        _free(2000)
+threading.Thread(target=_wait, daemon=True).start()
+'''
 
 SLOW_READ = '''\
 import os, sys, time
@@ -166,24 +177,16 @@ def test_r12_t62_a_a_slow_start_up_is_not_the_meters_work(tmp_path):
 
 
 def test_r12_t62_b_guard_a_busy_machine_does_not_break_the_bound(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(KEPT_WAITING)
     fx = _busy46(tmp_path / "fx")
     quiet = min(_meter_wall(fx) for _ in range(3))
-    k = 2 * len(os.sched_getaffinity(0))
-    hogs = [subprocess.Popen([sys.executable, "-c", "while True:\n    pass\n"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL) for _ in range(k)]
-    try:
-        time.sleep(0.5)
-        busy = _meter_wall(fx)
-        p = _f4_7()
-    finally:
-        for h in hogs:
-            if h.poll() is None:
-                os.kill(h.pid, signal.SIGKILL)
-            h.wait()
-    assert busy >= 2 * quiet, f"the busy-machine fixture is too weak: {k} hogs took the 46-lane " \
-                              f"run from {quiet:.2f} s to {busy:.2f} s wall, not twice"
-    assert _passed(p), f"with {k} CPU hogs (46-lane wall {quiet:.2f} s -> {busy:.2f} s) " \
+    busy = _meter_wall(fx, _env(site))
+    assert busy >= 2 * quiet, f"the busy-machine stand-in is too weak: it took the 46-lane run " \
+                              f"from {quiet:.2f} s to {busy:.2f} s wall, not twice"
+    p = _f4_7(_env(site))
+    assert _passed(p), f"kept off the CPU (46-lane wall {quiet:.2f} s -> {busy:.2f} s) " \
                        f"test_r5_f4_7 failed:\n{p.stdout[-2500:]}"
 
 

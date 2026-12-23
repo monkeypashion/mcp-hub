@@ -29,14 +29,14 @@ def test_reads_the_systemd_dialect(tmp_path: Path):
     p = tmp_path / "edge-env"
     p.write_text(
         "# seat credentials\n"
-        "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat-abc\n"
+        "CLAUDE_CODE_OAUTH_TOKEN=stand-in-for-a-token\n"
         "\n"
         'ANTHROPIC_API_KEY="sk-quoted"\n'
         "SINGLE='sk-single'\n",
         encoding="utf-8",
     )
     assert load_env_file(p) == {
-        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-abc",
+        "CLAUDE_CODE_OAUTH_TOKEN": "stand-in-for-a-token",
         "ANTHROPIC_API_KEY": "sk-quoted",
         "SINGLE": "sk-single",
     }
