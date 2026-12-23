@@ -88,8 +88,12 @@ def test_a_seat_is_allowed_to_confirm_its_mail():  # S11
 # ---- which broadcasts hold the read mark back ------------------------------------
 
 
-async def test_a_broadcast_never_sent_to_the_lane_cannot_be_confirmed(server, db):  # U19
+@pytest.mark.parametrize("sent_to_another", [False, True])
+async def test_a_broadcast_never_sent_to_the_lane_cannot_be_confirmed(
+        server, db, sent_to_another):  # U19
     await cast(server, "news")
+    if sent_to_another:
+        assert "news" in await read(server, NEWS, who=MATE)
     assert await confirm(server, db, "news") == "confirmed 0 message(s)"
     for _ in range(2):
         assert "news" in await read(server, NEWS)
@@ -113,6 +117,16 @@ async def test_a_broadcast_the_lane_is_never_shown_does_not_hold_the_mark(
     assert "one" in shown and "two" in shown and "unshown" not in shown
     await confirm(server, db, "one", "two")
     assert await read(server, NEWS) == ""
+
+
+@pytest.mark.parametrize("scope", ["sq", "fleet"])
+async def test_confirming_a_later_broadcast_does_not_skip_an_earlier_one(
+        server, db, scope):
+    await cast(server, "one", scope=scope)
+    await cast(server, "two")
+    await read(server, NEWS)
+    await confirm(server, db, "two")
+    assert "one" in await read(server, NEWS)
 
 
 async def test_another_lanes_confirm_does_not_count_as_mine(server, db):  # U11
@@ -173,14 +187,27 @@ async def _in_thread(command, *args):
 
 @pytest.mark.parametrize("shape", [
     lambda t: _hook(t, event="SessionStart"),                       # R02
+    lambda t: _hook(t, event="UserPromptSubmit"),
+    lambda t: _hook(t, event="SubagentStop"),
     lambda t: _hook(t, kind="hook_success"),                        # R03
     lambda t: _said(t, False, "Stop hook feedback:"),               # R04
     lambda t: _said(t, True, "Caveat: from a local command"),       # R05
+    lambda t: _said(t, True, "Quoted. Stop hook feedback:"),
+    lambda t: _said(t, True, "Stop hook output:"),
     lambda t: _tool(t, "notes__get_messages"),                      # R06
+    lambda t: _tool(t, "my_notes__get_messages"),
     # The call names a mail tool, so its record is not skipped unread.  R07
     lambda t: _tool(t, "mcp__docs__search", {"query": MAIL}),
-], ids=["another hook", "another record", "typed by a person",
-        "another client note", "not an MCP server", "another server's tool"])
+    lambda t: _tool(t, "mcp__docs__get_page", {"query": MAIL}),
+    lambda t: _tool(t, "mcp__hub__get_history", {"query": MAIL}),
+    lambda t: _tool(t, "mcp__hub__get_channel_messages", {"query": MAIL}),
+    lambda t: _tool(t, "mcp__hub__get_broadcasts", {"query": MAIL}),
+], ids=["the session-start hook", "the prompt hook", "a subagent's stop hook",
+        "another record", "typed by a person", "another client note",
+        "a note that quotes it", "a note that opens like it",
+        "not an MCP server", "nor this one", "another server's tool",
+        "another server's get tool", "the hub's history", "a channel's posts",
+        "the open broadcast feed"])
 async def test_the_same_text_from_elsewhere_does_not_prove_it_was_shown(
         server, monkeypatch, capsys, tmp_path, shape):
     assert "the plan changed" in await _next_stop(
@@ -379,11 +406,21 @@ async def _claim(server, host) -> str:
 @pytest.mark.parametrize("home, away", [
     (HOME, "100.127.255.254"), ("100.127.255.254", HOME),       # C02
     (f"::ffff:{HOME}", AWAY), (HOME, f"::ffff:{AWAY}"),         # C03
+    ("fd7a:115c:a1e0::9", "fd7a:115c:a1e0:ab12:4843:cd96:6258:b240"),
 ])
 async def test_every_address_of_the_private_network_is_compared(bare, db, home, away):
     await _live(bare, home)
     assert (await _claim(bare, away)).startswith("REFUSED")
     assert rows(db, "SELECT COUNT(*) FROM agent_keys") == [(0,)]
+
+
+@pytest.mark.parametrize("outside", ["100.63.255.254", "100.128.0.1"])
+async def test_an_address_just_outside_it_names_no_machine(bare, db, outside):
+    """So the claim goes through, and is recorded as not checked."""
+    await _live(bare, HOME)
+    assert (await _claim(bare, outside)).startswith("AGENT-KEY")
+    assert rows(db, "SELECT COUNT(*) FROM agent_key_events "
+                    "WHERE verdict = 'claimed-unchecked'") == [(1,)]
 
 
 async def test_one_machines_address_in_either_spelling_is_one_machine(bare, db):  # C03

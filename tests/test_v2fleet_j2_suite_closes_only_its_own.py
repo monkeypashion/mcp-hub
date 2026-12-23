@@ -25,24 +25,24 @@ def _is_open(conn) -> bool:
 
 @pytest.fixture(scope="module")
 def shared(tmp_path_factory):
-    """A database this whole file shares, opened before its first test."""
-    path = tmp_path_factory.mktemp("shared") / "hub.db"
-    return path, server._get_db(path)
+    """Databases this whole file shares, opened before its first test."""
+    paths = [tmp_path_factory.mktemp("shared") / f"{n}.db" for n in "abc"]
+    return [(path, server._get_db(path)) for path in paths]
 
 
 def _still_shared(shared) -> bool:
-    path, conn = shared
-    return _is_open(conn) and server._get_db(path) is conn
+    return all(_is_open(conn) and server._get_db(path) is conn
+               for path, conn in shared)
 
 
-def test_first_opens_two_databases_beside_the_shared_one(shared, tmp_path):
+def test_first_opens_two_databases_beside_the_shared_ones(shared, tmp_path):
     assert _still_shared(shared)
     for name in ("one.db", "two.db"):
         _opened.append(server._get_db(tmp_path / name))
     assert all(map(_is_open, _opened))
 
 
-def test_second_finds_both_closed_and_the_shared_one_open(shared):
+def test_second_finds_both_closed_and_the_shared_ones_open(shared):
     assert len(_opened) == 2, "run the whole file: the first test opens them"
     # The connections themselves, not the hub's list of them.
     assert [_is_open(c) for c in _opened] == [False, False]

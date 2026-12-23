@@ -87,8 +87,9 @@ async def test_the_stream_door_binds_a_name_with_no_key(h):  # U07
 # ---- armed is one lane's own fact ----------------------------------------------
 
 
-async def test_one_armed_lane_does_not_close_another_lanes_name(h):  # A02
-    await _seat(h, "x", arm=True)
+@pytest.mark.parametrize("armed", ["x", "z"])   # one sorts before y, one after
+async def test_one_armed_lane_does_not_close_another_lanes_name(h, armed):  # A02
+    await _seat(h, armed, arm=True)
     await _offline(h, "y", arm=False)
     s2 = _new(h)
     out = await _register(h, "y", s2)
