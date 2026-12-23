@@ -517,6 +517,16 @@ def _arrived_refs(messages_text: str, broadcasts_text: str) -> str:
     return ",".join(refs)
 
 
+async def _call(session: Any, tool: str, args: dict[str, Any]) -> Any:
+    """`session.call_tool`, raising when the tool failed. The client raises
+    only for a lost connection: a tool that failed answers normally, marked
+    isError, and its error text would pass for mail."""
+    result = await session.call_tool(tool, args)
+    if getattr(result, "isError", False):
+        raise RuntimeError(f"{tool}: {_extract_text(result)}")
+    return result
+
+
 async def _query_hub(
     hub_url: str, agent_name: str, project: str = "", card: str = "",
     decided: str = "", rendered_refs: str = "",
@@ -597,17 +607,17 @@ async def _query_hub(
                 if rendered_refs:
                     msg_args["rendered_refs"] = rendered_refs
                 try:
-                    messages_result = await session.call_tool("get_messages", msg_args)
+                    messages_result = await _call(session, "get_messages", msg_args)
                 except Exception:  # noqa: BLE001
                     try:
                         msg_args.pop("rendered_refs", None)
-                        messages_result = await session.call_tool(
-                            "get_messages", msg_args
+                        messages_result = await _call(
+                            session, "get_messages", msg_args
                         )
                     except Exception:  # noqa: BLE001
                         msg_args.pop("compact")
-                        messages_result = await session.call_tool(
-                            "get_messages", msg_args
+                        messages_result = await _call(
+                            session, "get_messages", msg_args
                         )
                 # compact=True mirrors the DM economy onto broadcasts (they were
                 # the unclipped half of the Stop-hook context tax).
@@ -616,26 +626,28 @@ async def _query_hub(
                 if rendered_refs:
                     bc_args["rendered_refs"] = rendered_refs
                 try:
-                    broadcasts_result = await session.call_tool(
-                        "get_broadcasts_for_agent", bc_args
+                    broadcasts_result = await _call(
+                        session, "get_broadcasts_for_agent", bc_args
                     )
                 except Exception:  # noqa: BLE001
                     try:
                         bc_args.pop("rendered_refs", None)
-                        broadcasts_result = await session.call_tool(
-                            "get_broadcasts_for_agent", bc_args
+                        broadcasts_result = await _call(
+                            session, "get_broadcasts_for_agent", bc_args
                         )
                     except Exception:  # noqa: BLE001
                         bc_args.pop("compact")
                         try:
-                            broadcasts_result = await session.call_tool(
-                                "get_broadcasts_for_agent", bc_args
+                            broadcasts_result = await _call(
+                                session, "get_broadcasts_for_agent", bc_args
                             )
-                        except Exception:  # noqa: BLE001
+                        except Exception as e:  # noqa: BLE001
                             # The DMs did arrive, and are shown and confirmed
                             # without the broadcasts (MH-H2). Those stay
                             # unconfirmed, so the next Stop gets them.
                             broadcasts_result = None
+                            print(f"mcp-hub stop-hook: broadcasts not read: {e}",
+                                  file=sys.stderr)
                 card_notice = ""  # card leg retired; the slot stays for callers
 
                 # F14 evidence leg: what this turn said, for evidence(lane).
@@ -651,7 +663,7 @@ async def _query_hub(
                         pass
 
                 try:
-                    agents_result = await session.call_tool("list_agents", {})
+                    agents_result = await _call(session, "list_agents", {})
                 except Exception:  # noqa: BLE001
                     agents_result = None   # unknown, NOT offline: see below
 
@@ -797,9 +809,12 @@ _LIVE_LINE_RE = re.compile(
 )
 # The render's own footer, and the section headers the spool writes: read as
 # STRUCTURE, never as items. Only these exact shapes; anything else fails open.
+# The middle part is what a hub says that marks mail read as it sends it; to a
+# caller that confirms, as this one does, it says nothing there.
 _COMPACT_FOOTER_RE = re.compile(
-    r"^\(\d+ already surfaced live — shortened to save context, and now "
-    r"marked read\. Full text: get_history\('[^']*'\)\)$"
+    r"^\(\d+ already surfaced live — shortened to save context"
+    r"(?:, and now marked read|, and the cursor is advanced)?"
+    r"\. Full text: get_history\('[^']*'\)\)$"
 )
 _SECTION_HEADERS = frozenset({
     "**Direct messages:**",

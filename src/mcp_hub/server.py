@@ -40,6 +40,7 @@ from mcp_hub import (
     tasks,
 )
 from mcp_hub.linebreaks import to_newlines
+from mcp_hub.schema import add_column
 
 from .session_registry import SessionRegistry, live_server_sessions
 
@@ -733,14 +734,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
 
     # Migrate: strike counter for existing decisions tables (deployed before
     # the 3-strike withdrawal rule).
-    try:
-        conn.execute(
-            "ALTER TABLE decisions ADD COLUMN "
-            "clear_strikes INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "decisions", "clear_strikes", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate: coverage-gap tracking (2026-07-27 — fo's five-lane false alarm:
     # a disconnected client produces an agent that BELIEVES it has seen
@@ -748,21 +742,14 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # events, and only the hub can supply the second"). offline_since stamps
     # when an agent's binding died; on the next coming-online the hub counts
     # what arrived in the gap and get_messages surfaces it ONCE.
-    for ddl in (
-        "ALTER TABLE agents ADD COLUMN offline_since REAL",
-        "ALTER TABLE agents ADD COLUMN gap_notice TEXT NOT NULL DEFAULT ''",
-        # Attribution grading (item 34): 'session-verified' when the calling
-        # session was bound to exactly the asserted from_agent; 'asserted'
-        # otherwise (ephemeral/unbound callers — stop-hook, daemons). The
-        # ledger reads attribution strength instead of presuming it.
-        "ALTER TABLE messages ADD COLUMN attribution TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE decisions ADD COLUMN attribution TEXT NOT NULL DEFAULT ''",
-    ):
-        try:
-            conn.execute(ddl)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "offline_since", "REAL")
+    add_column(conn, "agents", "gap_notice", "TEXT NOT NULL DEFAULT ''")
+    # Attribution grading (item 34): 'session-verified' when the calling
+    # session was bound to exactly the asserted from_agent; 'asserted'
+    # otherwise (ephemeral/unbound callers — stop-hook, daemons). The
+    # ledger reads attribution strength instead of presuming it.
+    add_column(conn, "messages", "attribution", "TEXT NOT NULL DEFAULT ''")
+    add_column(conn, "decisions", "attribution", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: stale flag. Three cardless turns stopped meaning "withdraw"
     # on 2026-07-27 — ~25 asks evaporated unanswered in one day because
@@ -771,13 +758,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # stale card stays status='open' — visible to the operator and every
     # existing open-reader — just demoted in sort order. Only an operator
     # answer, an agent DECIDED, or supersession by a new ask closes a card.
-    try:
-        conn.execute(
-            "ALTER TABLE decisions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "decisions", "stale", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate (#237, operator-approved 2026-08-28): stored turn-rate
     # staleness is retired — the flag recorded the SENDER's chatter, not the
@@ -792,47 +773,23 @@ def init_db(db_path: Path = DB_PATH) -> None:
         conn.commit()
 
     # Migrate: add bio column for existing databases
-    try:
-        conn.execute("ALTER TABLE agents ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "bio", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: record WHICH binding generation a message was pushed to, so the
     # Stop hook can tell "you already saw this live" from "this may have gone
     # into a dead stream". Empty string = never pushed live (or pushed by a
     # pre-migration hub) -> always rendered in full.
-    try:
-        conn.execute(
-            "ALTER TABLE messages ADD COLUMN pushed_gen TEXT NOT NULL DEFAULT ''"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "pushed_gen", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: mail is read when the client CONFIRMS it, not when the hub
     # sends it. offered_at is the first time a drain sent the message (0 =
     # never); broadcast_offered_id is the highest broadcast a drain has sent.
     # Offered and not confirmed stays unread, and is shown again.
-    for ddl in (
-        "ALTER TABLE messages ADD COLUMN offered_at REAL NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN broadcast_offered_id "
-        "INTEGER NOT NULL DEFAULT 0",
-    ):
-        try:
-            conn.execute(ddl)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "messages", "offered_at", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "broadcast_offered_id", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate: add priority column for existing databases
-    try:
-        conn.execute(
-            "ALTER TABLE messages ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "priority", "TEXT NOT NULL DEFAULT 'normal'")
 
     # Migrate: the broadcast cursor's PENDING half — what was pushed live to
     # this agent but has not yet been proven rendered, and the binding
@@ -847,22 +804,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
     #
     # 0 / '' = nothing pending, which is exactly right for a pre-migration hub:
     # it advanced on push, so it has no pending state to carry forward.
-    try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN broadcast_pending_id "
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
-    try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN broadcast_pending_gen "
-            "TEXT NOT NULL DEFAULT ''"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "broadcast_pending_id", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "broadcast_pending_gen", "TEXT NOT NULL DEFAULT ''")
 
     # Card #59 wake-batching state. prev_idle_at bounds "the agent's last
     # turn" for rule 3 (a reply to a message sent after this mark wakes its
@@ -871,13 +814,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # for pre-migration rows: no bound falls back to the recency window,
     # and a zero hold stamp means the sweep may fire at the first quorum.
     for col in ("prev_idle_at", "last_hold_wake_at"):
-        try:
-            conn.execute(
-                f"ALTER TABLE agents ADD COLUMN {col} REAL NOT NULL DEFAULT 0"
-            )
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+        add_column(conn, "agents", col, "REAL NOT NULL DEFAULT 0")
 
     # Rule 5's server-side witness: one row per DELIVERED wake, with the
     # reason it fired (urgent | reply | hold). The ledger's before/after is
@@ -893,16 +830,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
             held_max TEXT NOT NULL DEFAULT ''
         )"""
     )
-    try:
-        # Migration for tables created before rule 4a (card #73): held_max
-        # records WHAT the backstop fired for ('normal' | 'urgent', hold
-        # rows only) — the field the 4a debate lacked when 70% of wakes
-        # turned out to be the backstop and nothing recorded their cargo.
-        conn.execute(
-            "ALTER TABLE wake_log ADD COLUMN held_max TEXT NOT NULL DEFAULT ''"
-        )
-    except Exception:  # noqa: BLE001 — column already exists (fresh table)
-        pass
+    # Migration for tables created before rule 4a (card #73): held_max
+    # records WHAT the backstop fired for ('normal' | 'urgent', hold
+    # rows only) — the field the 4a debate lacked when 70% of wakes
+    # turned out to be the backstop and nothing recorded their cargo.
+    add_column(conn, "wake_log", "held_max", "TEXT NOT NULL DEFAULT ''")
     conn.commit()
 
     # The shared delivery record (card #56). One row = one message body
@@ -929,22 +861,23 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # bumped to current-max on register for first-time agents). Existing
     # rows: bump them to current-max here so we don't firehose them with
     # historical broadcasts they already lived through.
+    #
+    # One transaction: a start cut off between the two would leave the column
+    # there and the bump undone for good.
+    conn.execute("BEGIN")
     try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN last_broadcast_seen_id "
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-        # Catch existing agents up to "now" so the first Stop hook fire
-        # post-migration doesn't dump every broadcast in the feed.
-        conn.execute(
-            "UPDATE agents SET last_broadcast_seen_id = ("
-            "  SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel = ?"
-            ")",
-            (_BROADCAST_CHANNEL,),
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+        if add_column(conn, "agents", "last_broadcast_seen_id",
+                      "INTEGER NOT NULL DEFAULT 0"):
+            conn.execute(
+                "UPDATE agents SET last_broadcast_seen_id = ("
+                "  SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel = ?"
+                ")",
+                (_BROADCAST_CHANNEL,),
+            )
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
 
     # SQUADS — who a broadcast reaches. An agent belongs to ANY NUMBER of them
     # (operator, 2026-07-27: "like a human developer can"), so membership is a
@@ -992,12 +925,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # where a squad quietly accumulates members who stopped being in it months
     # ago. See purge_expired_memberships for why the deadline is ENFORCED at
     # every read rather than merely recorded here.
-    try:
-        conn.execute(
-            "ALTER TABLE squad_members ADD COLUMN expires REAL NOT NULL DEFAULT 0"
-        )
-    except sqlite3.OperationalError:
-        pass  # already migrated — idempotent-by-exception, as elsewhere
+    add_column(conn, "squad_members", "expires", "REAL NOT NULL DEFAULT 0")
     conn.commit()
 
     # Per-channel subscriptions (2026-07-29, operator-approved): channel
@@ -1033,11 +961,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # harmless — but nothing reads it. Any value it holds is migrated once into
     # the table below, so a hub that briefly ran the single-squad build keeps
     # its memberships instead of silently losing them.
-    try:
-        conn.execute("ALTER TABLE agents ADD COLUMN team TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "team", "TEXT NOT NULL DEFAULT ''")
     # The column is CLEARED once carried over, which is what makes this
     # one-shot rather than merely idempotent against its own output.
     #
@@ -1073,11 +997,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # catch-up would show an agent history it was never party to (or hide
     # history it was). Empty = fleet-wide, which is what every pre-existing row
     # was, so the default is also the correct backfill.
-    try:
-        conn.execute("ALTER TABLE messages ADD COLUMN audience TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "audience", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: add idle-tracking columns. Used by the Case 1 wake-on-low-prio
     # path: low-prio DMs to an idle recipient fire wake (so soft asks
@@ -1087,15 +1007,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # last_idle_at decays the flag — if a session crashed without firing
     # the Stop-hook un-idle, we treat is_idle=1 with last_idle_at older
     # than IDLE_DECAY_SECONDS as "presumed dead" and don't wake on low.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN is_idle INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN last_idle_at REAL NOT NULL DEFAULT 0",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "is_idle", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "last_idle_at", "REAL NOT NULL DEFAULT 0")
 
     # Migrate: focus mode. The hub models two states — in a turn, and idle —
     # and treats idle as safe to interrupt. But an agent watching a deploy or
@@ -1107,31 +1020,16 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # design: a silencer that can be left on forever is a silent-drop bug
     # waiting to happen, and this codebase has shipped enough of those. A
     # forgotten focus lapses on its own.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN focus_until REAL NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN focus_reason TEXT NOT NULL DEFAULT ''",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "focus_until", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "focus_reason", "TEXT NOT NULL DEFAULT ''")
 
     # Transcript-mtime activity. See TRANSCRIPT_STALE_SECONDS for why
     # transcript_reported_at exists as its own column: without it, a lane that
     # stops reporting is indistinguishable from one that has gone quiet, and
     # the frozen mtime keeps producing a plausible, growing, wrong answer.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN transcript_mtime REAL NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN transcript_count INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN transcript_reported_at REAL NOT NULL "
-        "DEFAULT 0",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "transcript_mtime", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "transcript_count", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "transcript_reported_at", "REAL NOT NULL DEFAULT 0")
 
     # W3.1: the lineage graph — work-item relationships as data, in service
     # of a legible forward path (operator's corrected requirement, 2026-08-26
@@ -2854,6 +2752,16 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             from . import __version__ as pkg_version
         except Exception:  # noqa: BLE001
             pkg_version = "?"
+        # "ok" has to mean a lane can read its mail, so read what an inbox
+        # read needs. One row each: this is asked often.
+        fault = {}
+        try:
+            conn = _get_db(db_path)
+            conn.execute("SELECT read, offered_at FROM messages LIMIT 1").fetchone()
+            conn.execute("SELECT last_broadcast_seen_id, broadcast_offered_id "
+                         "FROM agents LIMIT 1").fetchone()
+        except sqlite3.Error as e:
+            fault = {"status": "error", "database": f"{type(e).__name__}: {e}"}
         return JSONResponse(
             {
                 "status": "ok",
@@ -2865,7 +2773,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime(_PROCESS_STARTED)
                 ),
                 "agents_bound": len(registry.names()),
-            }
+                **fault,
+            },
+            status_code=503 if fault else 200,
         )
 
     def touch_session(name: str, ctx: Context | None) -> None:

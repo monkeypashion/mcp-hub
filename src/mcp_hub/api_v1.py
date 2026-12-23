@@ -38,6 +38,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 # create_server, precisely so the http surface stays optional for stdio runs.
 # The one-way edge means the loan deadline is enforced by the same function on
 # both surfaces — a second implementation here is a second chance to disagree.
+from mcp_hub.schema import add_column
 from mcp_hub.server import purge_expired_memberships
 from mcp_hub.spec_guard import validate_spec
 
@@ -276,13 +277,8 @@ def init_api_tables(conn: sqlite3.Connection) -> None:
     )
     # Membership provenance: API-set rows say so, workspace-seeded rows will
     # say which file — the fix-by-design for the board's union-attribution
-    # defect. ALTER is idempotent-by-exception, matching server.py migrations.
-    try:
-        conn.execute(
-            "ALTER TABLE squad_members ADD COLUMN source TEXT NOT NULL DEFAULT ''"
-        )
-    except sqlite3.OperationalError:
-        pass
+    # defect.
+    add_column(conn, "squad_members", "source", "TEXT NOT NULL DEFAULT ''")
     # Roster rows gained two fields after the table shipped, and the live hub
     # already holds the old shape — CREATE TABLE IF NOT EXISTS silently does
     # nothing for it, so they arrive by ALTER or not at all.
@@ -290,34 +286,17 @@ def init_api_tables(conn: sqlite3.Connection) -> None:
     # `running` has NO DEFAULT on purpose: NULL is "the edge could not read
     # tmux", which every pre-existing row honestly is. Defaulting it to 0
     # would mark the whole fleet down on the deploy that adds the column.
-    for _sql in (
-        "ALTER TABLE api_machine_agents ADD COLUMN comms INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE api_machine_agents ADD COLUMN running INTEGER",
-    ):
-        try:
-            conn.execute(_sql)
-        except sqlite3.OperationalError:
-            pass
+    add_column(conn, "api_machine_agents", "comms", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "api_machine_agents", "running", "INTEGER")
     # Substrate-specific seat fields. The live hub's api_seats predates this,
     # and CREATE TABLE IF NOT EXISTS silently does nothing for it — so the
     # column has to arrive by ALTER or every deployed hub keeps the old shape.
-    try:
-        conn.execute(
-            "ALTER TABLE api_seats ADD COLUMN spec TEXT NOT NULL DEFAULT '{}'"
-        )
-    except sqlite3.OperationalError:
-        pass
+    add_column(conn, "api_seats", "spec", "TEXT NOT NULL DEFAULT '{}'")
     # The edge's self-report (W1.2): when did a pass last run HERE, and what
     # was its own verdict. Nullable on purpose — NULL is "no edge has ever
     # reported", which must stay distinguishable from both ok and failed.
-    for _sql in (
-        "ALTER TABLE api_machines ADD COLUMN edge_last_run REAL",
-        "ALTER TABLE api_machines ADD COLUMN edge_result TEXT",
-    ):
-        try:
-            conn.execute(_sql)
-        except sqlite3.OperationalError:
-            pass
+    add_column(conn, "api_machines", "edge_last_run", "REAL")
+    add_column(conn, "api_machines", "edge_result", "TEXT")
     # Seat lifecycle events — APPEND-ONLY provenance for every existence
     # transition (W1.1). A bare `archived` flag answers "is it archived now"
     # and destroys when/by-whom/why — FDM's estate marked a live healthy

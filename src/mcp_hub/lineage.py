@@ -38,6 +38,7 @@ import sqlite3
 import time
 
 from mcp_hub.refs import Ref, RefError, canonical, parse_ref
+from mcp_hub.schema import add_column
 
 __all__ = [
     "PREDICATES",
@@ -101,15 +102,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     # asserted it is load-bearing: the same authority that declares must
     # clear, and a consumer weights an attributed-but-unverified declaration
     # below an ownership-verified one.
-    for _sql in (
-        "ALTER TABLE lineage_edges ADD COLUMN declared_by TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE lineage_edges ADD COLUMN cleared_at REAL",
-        "ALTER TABLE lineage_edges ADD COLUMN cleared_by TEXT",
-    ):
-        try:
-            conn.execute(_sql)
-        except sqlite3.OperationalError:
-            pass
+    add_column(conn, "lineage_edges", "declared_by", "TEXT NOT NULL DEFAULT ''")
+    add_column(conn, "lineage_edges", "cleared_at", "REAL")
+    add_column(conn, "lineage_edges", "cleared_by", "TEXT")
     conn.commit()
 
 
