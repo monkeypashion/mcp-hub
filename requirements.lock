@@ -2,11 +2,11 @@ aiofile==3.12.3
 annotated-types==0.8.0
 anyio==4.15.0
 attrs==26.1.0
-Authlib==1.8.0
+Authlib==1.9.1
 beartype==0.22.9
 cachetools==7.1.8
 caio==0.12.2
-certifi==2026.7.22
+certifi==2026.10.18
 cffi==2.1.1
 click==8.5.0
 cryptography==50.0.1
@@ -35,12 +35,12 @@ jsonschema-specifications==2025.9.1
 keyring==25.7.0
 linkify-it-py==2.2.0
 markdown-it-py==4.2.0
-mcp==1.29.1
+mcp==1.30.0
 mdit-py-plugins==0.6.1
 mdurl==0.1.2
 more-itertools==11.1.0
 openapi-pydantic==0.5.1
-opentelemetry-api==1.44.0
+opentelemetry-api==1.45.2
 packaging==26.3
 pathable==0.6.0
 platformdirs==4.11.7
@@ -50,7 +50,7 @@ pydantic==2.13.5
 pydantic-settings==2.15.0
 pydantic_core==2.46.5
 Pygments==2.21.0
-PyJWT==2.13.0
+PyJWT==2.15.1
 pyperclip==1.11.0
 python-dotenv==1.2.3
 python-multipart==0.0.32

@@ -76,6 +76,7 @@ from typing import Any, Callable
 
 from mcp_hub import identity, lineage, refs, spec_guard
 from mcp_hub.linebreaks import to_newlines
+from mcp_hub.schema import add_column
 
 logger = logging.getLogger(__name__)
 
@@ -207,37 +208,6 @@ def task_id_from_text(raw: Any) -> int | None:
     return value if value <= MAX_TASK_ID else None
 
 
-def _add_column(
-    conn: sqlite3.Connection, statement: str, column: str
-) -> None:
-    """Run one ADD COLUMN, passing over ONLY "the column is already there".
-
-    The migration has to be idempotent — `ensure_schema` runs at every start,
-    on a store that may already carry the column — and r7 got that by
-    swallowing every `sqlite3.OperationalError`. It therefore also swallowed
-    `database is locked` and every other failure, after which the hub came UP
-    on a store with no `key_note` and every task act failed on the missing
-    column until somebody restarted it (mcp-hub finding 2, r8).
-
-    So a store that could not be upgraded stops the hub HERE, at start,
-    naming the statement that failed. Nothing then runs against a store
-    missing the column: a task act that dies on it one turn later looks like
-    a bug in the act, and the start that let it happen looks healthy.
-    """
-    try:
-        conn.execute(statement)
-    except sqlite3.OperationalError as e:
-        if f"duplicate column name: {column}" in str(e).lower():
-            return  # already upgraded — the one error that means "done"
-        raise RuntimeError(
-            f"the task store could not be upgraded: {statement!r} failed with "
-            f"{type(e).__name__}: {e}. The hub does not start on a store "
-            f"missing {column!r} — every task act would fail on it until a "
-            f"restart, and a start that swallowed this reports success for a "
-            f"store it knows is broken."
-        ) from e
-
-
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the two tables. Called from `init_db`, as `evidence.ensure_schema`
     is — the store owns its own schema, so nothing else has to know its shape."""
@@ -289,9 +259,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     # it is the hub saying what `enforce` would have stopped, which must never
     # be mixed into the actor's own words — a done's `result` stays exactly
     # what the owner passed, so a reader can quote it without quoting us.
-    _add_column(
-        conn, "ALTER TABLE task_events ADD COLUMN key_note TEXT", "key_note"
-    )
+    add_column(conn, "task_events", "key_note", "TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks (state)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner)")
     conn.execute(

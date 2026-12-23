@@ -339,13 +339,17 @@ class SessionRegistry:
     # -- mutation ------------------------------------------------------------
 
     def bind(self, name: str, session: ServerSession,
-             source: str = "register") -> None:
+             source: str = "register", peer: str = "") -> None:
         """Bind `name` to `session`, making it the PRIMARY for `name`.
 
         `source` is provenance for the attribution grading and the bind-diag
         log: "register" (explicit tool call), "touch" (identifying tool
         call), or "url" (transport-level identity from ?agent= — the
         auto-rebind sweep, no agent turn involved).
+
+        `peer` is the address the session was seen at. It is kept ON the
+        session, so it lives and dies with it whichever way the binding
+        ends, and an unknown one never wipes a known one.
 
         Re-binding the same name to the same session is a no-op for the
         index but still refreshes the activity timestamp — that's the
@@ -363,6 +367,8 @@ class SessionRegistry:
         now = time.time()
         with self._lock:
             self._bind_source[name] = source
+            if peer:
+                session._hub_peer = peer  # type: ignore[attr-defined]
             old = self._by_name.get(name)
             if old is session:
                 # Same session — refresh activity, don't touch indexes.
@@ -403,6 +409,11 @@ class SessionRegistry:
             self._undeliverable_beats.pop(name, None)
             self._wake_expect.pop(name, None)
             self._wake_strikes.pop(name, None)
+
+    @staticmethod
+    def peer(session: ServerSession) -> str:
+        """The address `session` was last bound from, "" when unknown."""
+        return getattr(session, "_hub_peer", "")
 
     def names_for_session(self, session: ServerSession) -> set[str]:
         """Agent names this session is bound to (empty for unbound /

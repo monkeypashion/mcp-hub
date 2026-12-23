@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextvars
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from mcp_hub import (
     tasks,
 )
 from mcp_hub.linebreaks import to_newlines
+from mcp_hub.schema import add_column
 
 from .session_registry import SessionRegistry, live_server_sessions
 
@@ -200,6 +202,32 @@ def _http_request(ctx: Any) -> Any:
         return ctx.request_context.request
     except Exception:  # noqa: BLE001
         return None
+
+
+def _request_peer(ctx: Any) -> str:
+    """The address this call came from, or "" when there is none to know."""
+    client = getattr(_http_request(ctx), "client", None)
+    return str(getattr(client, "host", "") or "")
+
+
+# The private network's own ranges (Tailscale's v4 and v6). An address in one
+# of them names one machine; anything else may be a proxy, a docker gateway or
+# a home router that many machines sit behind.
+_TAILNET_RANGES = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def _machine_address(peer: str) -> Any:
+    """`peer` as an address that names one machine, or None. A machine has
+    one of each kind, so only two of the SAME version can be compared."""
+    try:
+        addr: Any = ipaddress.ip_address(peer)
+    except ValueError:
+        return None
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    return addr if any(addr in net for net in _TAILNET_RANGES) else None
 
 
 def _presented_header(ctx: Any, header: str) -> str:
@@ -630,6 +658,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
         CREATE INDEX IF NOT EXISTS idx_msg_to ON messages(to_agent, read);
         CREATE INDEX IF NOT EXISTS idx_msg_channel ON messages(channel, ts);
         CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts);
+        -- A name's history: what it sent and what it was sent, newest first,
+        -- each read straight off its own index with no walk and no sort.
+        CREATE INDEX IF NOT EXISTS idx_msg_from_ts ON messages(from_agent, ts);
+        CREATE INDEX IF NOT EXISTS idx_msg_to_ts ON messages(to_agent, ts);
 
         -- Memory transfer store: a staging area for exporting a clone's
         -- Claude memory files to its twins (same derived project, other
@@ -702,14 +734,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
 
     # Migrate: strike counter for existing decisions tables (deployed before
     # the 3-strike withdrawal rule).
-    try:
-        conn.execute(
-            "ALTER TABLE decisions ADD COLUMN "
-            "clear_strikes INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "decisions", "clear_strikes", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate: coverage-gap tracking (2026-07-27 — fo's five-lane false alarm:
     # a disconnected client produces an agent that BELIEVES it has seen
@@ -717,21 +742,14 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # events, and only the hub can supply the second"). offline_since stamps
     # when an agent's binding died; on the next coming-online the hub counts
     # what arrived in the gap and get_messages surfaces it ONCE.
-    for ddl in (
-        "ALTER TABLE agents ADD COLUMN offline_since REAL",
-        "ALTER TABLE agents ADD COLUMN gap_notice TEXT NOT NULL DEFAULT ''",
-        # Attribution grading (item 34): 'session-verified' when the calling
-        # session was bound to exactly the asserted from_agent; 'asserted'
-        # otherwise (ephemeral/unbound callers — stop-hook, daemons). The
-        # ledger reads attribution strength instead of presuming it.
-        "ALTER TABLE messages ADD COLUMN attribution TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE decisions ADD COLUMN attribution TEXT NOT NULL DEFAULT ''",
-    ):
-        try:
-            conn.execute(ddl)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "offline_since", "REAL")
+    add_column(conn, "agents", "gap_notice", "TEXT NOT NULL DEFAULT ''")
+    # Attribution grading (item 34): 'session-verified' when the calling
+    # session was bound to exactly the asserted from_agent; 'asserted'
+    # otherwise (ephemeral/unbound callers — stop-hook, daemons). The
+    # ledger reads attribution strength instead of presuming it.
+    add_column(conn, "messages", "attribution", "TEXT NOT NULL DEFAULT ''")
+    add_column(conn, "decisions", "attribution", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: stale flag. Three cardless turns stopped meaning "withdraw"
     # on 2026-07-27 — ~25 asks evaporated unanswered in one day because
@@ -740,13 +758,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # stale card stays status='open' — visible to the operator and every
     # existing open-reader — just demoted in sort order. Only an operator
     # answer, an agent DECIDED, or supersession by a new ask closes a card.
-    try:
-        conn.execute(
-            "ALTER TABLE decisions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "decisions", "stale", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate (#237, operator-approved 2026-08-28): stored turn-rate
     # staleness is retired — the flag recorded the SENDER's chatter, not the
@@ -761,32 +773,23 @@ def init_db(db_path: Path = DB_PATH) -> None:
         conn.commit()
 
     # Migrate: add bio column for existing databases
-    try:
-        conn.execute("ALTER TABLE agents ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "bio", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: record WHICH binding generation a message was pushed to, so the
     # Stop hook can tell "you already saw this live" from "this may have gone
     # into a dead stream". Empty string = never pushed live (or pushed by a
     # pre-migration hub) -> always rendered in full.
-    try:
-        conn.execute(
-            "ALTER TABLE messages ADD COLUMN pushed_gen TEXT NOT NULL DEFAULT ''"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "pushed_gen", "TEXT NOT NULL DEFAULT ''")
+
+    # Migrate: mail is read when the client CONFIRMS it, not when the hub
+    # sends it. offered_at is the first time a drain sent the message (0 =
+    # never); broadcast_offered_id is the highest broadcast a drain has sent.
+    # Offered and not confirmed stays unread, and is shown again.
+    add_column(conn, "messages", "offered_at", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "broadcast_offered_id", "INTEGER NOT NULL DEFAULT 0")
 
     # Migrate: add priority column for existing databases
-    try:
-        conn.execute(
-            "ALTER TABLE messages ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "priority", "TEXT NOT NULL DEFAULT 'normal'")
 
     # Migrate: the broadcast cursor's PENDING half — what was pushed live to
     # this agent but has not yet been proven rendered, and the binding
@@ -801,22 +804,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
     #
     # 0 / '' = nothing pending, which is exactly right for a pre-migration hub:
     # it advanced on push, so it has no pending state to carry forward.
-    try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN broadcast_pending_id "
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
-    try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN broadcast_pending_gen "
-            "TEXT NOT NULL DEFAULT ''"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "broadcast_pending_id", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "broadcast_pending_gen", "TEXT NOT NULL DEFAULT ''")
 
     # Card #59 wake-batching state. prev_idle_at bounds "the agent's last
     # turn" for rule 3 (a reply to a message sent after this mark wakes its
@@ -825,13 +814,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # for pre-migration rows: no bound falls back to the recency window,
     # and a zero hold stamp means the sweep may fire at the first quorum.
     for col in ("prev_idle_at", "last_hold_wake_at"):
-        try:
-            conn.execute(
-                f"ALTER TABLE agents ADD COLUMN {col} REAL NOT NULL DEFAULT 0"
-            )
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+        add_column(conn, "agents", col, "REAL NOT NULL DEFAULT 0")
 
     # Rule 5's server-side witness: one row per DELIVERED wake, with the
     # reason it fired (urgent | reply | hold). The ledger's before/after is
@@ -847,16 +830,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
             held_max TEXT NOT NULL DEFAULT ''
         )"""
     )
-    try:
-        # Migration for tables created before rule 4a (card #73): held_max
-        # records WHAT the backstop fired for ('normal' | 'urgent', hold
-        # rows only) — the field the 4a debate lacked when 70% of wakes
-        # turned out to be the backstop and nothing recorded their cargo.
-        conn.execute(
-            "ALTER TABLE wake_log ADD COLUMN held_max TEXT NOT NULL DEFAULT ''"
-        )
-    except Exception:  # noqa: BLE001 — column already exists (fresh table)
-        pass
+    # Migration for tables created before rule 4a (card #73): held_max
+    # records WHAT the backstop fired for ('normal' | 'urgent', hold
+    # rows only) — the field the 4a debate lacked when 70% of wakes
+    # turned out to be the backstop and nothing recorded their cargo.
+    add_column(conn, "wake_log", "held_max", "TEXT NOT NULL DEFAULT ''")
     conn.commit()
 
     # The shared delivery record (card #56). One row = one message body
@@ -883,22 +861,23 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # bumped to current-max on register for first-time agents). Existing
     # rows: bump them to current-max here so we don't firehose them with
     # historical broadcasts they already lived through.
+    #
+    # One transaction: a start cut off between the two would leave the column
+    # there and the bump undone for good.
+    conn.execute("BEGIN")
     try:
-        conn.execute(
-            "ALTER TABLE agents ADD COLUMN last_broadcast_seen_id "
-            "INTEGER NOT NULL DEFAULT 0"
-        )
-        # Catch existing agents up to "now" so the first Stop hook fire
-        # post-migration doesn't dump every broadcast in the feed.
-        conn.execute(
-            "UPDATE agents SET last_broadcast_seen_id = ("
-            "  SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel = ?"
-            ")",
-            (_BROADCAST_CHANNEL,),
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+        if add_column(conn, "agents", "last_broadcast_seen_id",
+                      "INTEGER NOT NULL DEFAULT 0"):
+            conn.execute(
+                "UPDATE agents SET last_broadcast_seen_id = ("
+                "  SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel = ?"
+                ")",
+                (_BROADCAST_CHANNEL,),
+            )
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
 
     # SQUADS — who a broadcast reaches. An agent belongs to ANY NUMBER of them
     # (operator, 2026-07-27: "like a human developer can"), so membership is a
@@ -946,12 +925,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # where a squad quietly accumulates members who stopped being in it months
     # ago. See purge_expired_memberships for why the deadline is ENFORCED at
     # every read rather than merely recorded here.
-    try:
-        conn.execute(
-            "ALTER TABLE squad_members ADD COLUMN expires REAL NOT NULL DEFAULT 0"
-        )
-    except sqlite3.OperationalError:
-        pass  # already migrated — idempotent-by-exception, as elsewhere
+    add_column(conn, "squad_members", "expires", "REAL NOT NULL DEFAULT 0")
     conn.commit()
 
     # Per-channel subscriptions (2026-07-29, operator-approved): channel
@@ -987,11 +961,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # harmless — but nothing reads it. Any value it holds is migrated once into
     # the table below, so a hub that briefly ran the single-squad build keeps
     # its memberships instead of silently losing them.
-    try:
-        conn.execute("ALTER TABLE agents ADD COLUMN team TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "agents", "team", "TEXT NOT NULL DEFAULT ''")
     # The column is CLEARED once carried over, which is what makes this
     # one-shot rather than merely idempotent against its own output.
     #
@@ -1027,11 +997,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # catch-up would show an agent history it was never party to (or hide
     # history it was). Empty = fleet-wide, which is what every pre-existing row
     # was, so the default is also the correct backfill.
-    try:
-        conn.execute("ALTER TABLE messages ADD COLUMN audience TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass  # Column already exists
+    add_column(conn, "messages", "audience", "TEXT NOT NULL DEFAULT ''")
 
     # Migrate: add idle-tracking columns. Used by the Case 1 wake-on-low-prio
     # path: low-prio DMs to an idle recipient fire wake (so soft asks
@@ -1041,15 +1007,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # last_idle_at decays the flag — if a session crashed without firing
     # the Stop-hook un-idle, we treat is_idle=1 with last_idle_at older
     # than IDLE_DECAY_SECONDS as "presumed dead" and don't wake on low.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN is_idle INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN last_idle_at REAL NOT NULL DEFAULT 0",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "is_idle", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "last_idle_at", "REAL NOT NULL DEFAULT 0")
 
     # Migrate: focus mode. The hub models two states — in a turn, and idle —
     # and treats idle as safe to interrupt. But an agent watching a deploy or
@@ -1061,31 +1020,16 @@ def init_db(db_path: Path = DB_PATH) -> None:
     # design: a silencer that can be left on forever is a silent-drop bug
     # waiting to happen, and this codebase has shipped enough of those. A
     # forgotten focus lapses on its own.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN focus_until REAL NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN focus_reason TEXT NOT NULL DEFAULT ''",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "focus_until", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "focus_reason", "TEXT NOT NULL DEFAULT ''")
 
     # Transcript-mtime activity. See TRANSCRIPT_STALE_SECONDS for why
     # transcript_reported_at exists as its own column: without it, a lane that
     # stops reporting is indistinguishable from one that has gone quiet, and
     # the frozen mtime keeps producing a plausible, growing, wrong answer.
-    for col_sql in (
-        "ALTER TABLE agents ADD COLUMN transcript_mtime REAL NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN transcript_count INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE agents ADD COLUMN transcript_reported_at REAL NOT NULL "
-        "DEFAULT 0",
-    ):
-        try:
-            conn.execute(col_sql)
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+    add_column(conn, "agents", "transcript_mtime", "REAL NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "transcript_count", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "agents", "transcript_reported_at", "REAL NOT NULL DEFAULT 0")
 
     # W3.1: the lineage graph — work-item relationships as data, in service
     # of a legible forward path (operator's corrected requirement, 2026-08-26
@@ -1577,6 +1521,9 @@ def is_interactive_client(session: Any) -> bool:
 
 _URL_AGENT_ATTR = "_hub_url_agent"
 _URL_SEEN_ATTR = "_hub_url_seen"
+# The address the transport's requests come from, so a seat the sweep binds
+# has one for a first key claim to be compared with, like any other seat.
+_URL_PEER_ATTR = "_hub_url_peer"
 # sha256 of the agent key the transport's requests presented ("" for none),
 # so the rebind sweep can hold a keyed ?agent= name to the same gate as a
 # tool call (MH-H1). The hash, never the key, sits on the transport.
@@ -1702,6 +1649,9 @@ def _ensure_url_identity_patched() -> None:
             transport = (
                 getattr(self, "_server_instances", {}).get(sid) if sid else None
             )
+            if transport is not None:
+                setattr(transport, _URL_PEER_ATTR,
+                        str((scope.get("client") or ("",))[0] or ""))
             if agent:
                 if transport is not None:
                     setattr(transport, _URL_AGENT_ATTR, agent)
@@ -1760,11 +1710,12 @@ def _ensure_url_identity_patched() -> None:
             logger.exception("url-identity capture failed; request unaffected")
         result = await original(self, scope, receive, send)
         # AFTER the library has handled it: a DELETE has now terminated the
-        # transport, and this is where it stops being held. Done here rather
-        # than by a timer because `session_idle_timeout` would also reap
-        # LIVE-but-idle sessions — which is precisely what a bound agent
-        # between wakes is, so arming it would trade this leak for silent
-        # unwakeability.
+        # transport, and this is where it stops being held. A client that
+        # never sends one is left to the library's `session_idle_timeout`
+        # (on by default since mcp 1.30.0). That limit counts an open GET
+        # stream as a request in flight, so a bound agent between wakes is
+        # never closed by it; only a session nobody is listening on is.
+        # tests/test_quiet_listener_outlives_idle_limit.py holds it to that.
         if (scope.get("method") or "").upper() == "DELETE":
             deleted_sid = ""
             for k, v in scope.get("headers") or ():
@@ -2288,7 +2239,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                                 held["key_hash"].encode()))):
                         continue
                     was_bound = current is not None
-                    registry.bind(name, session, source="url")
+                    registry.bind(name, session, source="url",
+                                  peer=getattr(transport, _URL_PEER_ATTR, ""))
                     conn.execute(
                         "UPDATE agents SET status = 'online', last_seen = ? "
                         "WHERE name = ?", (time.time(), name),
@@ -2324,8 +2276,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         conn.commit()
         # `unarmed` is the migration's steady state (the rebind sweep meets
         # it every pass), so it is counted, not shouted.
-        (logger.debug if verdict == "unarmed" else logger.warning)(
-            "agent-key %s: %s %s (%s)", verdict, action, name, detail)
+        say = logger.debug if verdict == "unarmed" else logger.warning
+        say("agent-key %s: %s %s (%s)", verdict, action, name, detail)
 
     def _key_verdict(
         name: str, presented_hash: str, action: str, peer: str = "",
@@ -2397,8 +2349,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 ):
                     return "key-verified", ""
             return "", ""
-        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
-        return _key_verdict(name, presented_hash, action, peer)
+        return _key_verdict(name, presented_hash, action, _request_peer(ctx))
 
     def _url_bind_allowed(name: str, presented_hash: str) -> bool:
         return not _key_verdict(name, presented_hash, "url-rebind")[1]
@@ -2536,8 +2487,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             return ""
         notice = _SEAT_NOTICE if live else _EMPTY_SEAT_NOTICE
         conn = _get_db(db_path)
-        req = _http_request(ctx)
-        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
+        peer = _request_peer(ctx)
         _note_key_event(conn, name, "register", "refused",
                         ("live" if live else "empty") + " seat, no key"
                         + (f" from {peer}" if peer else ""))
@@ -2569,8 +2519,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         refusal, after one agent_key_events row under the verb's own name."""
         if not _rule_applies(ctx, name) or _proven_owner(ctx, name):
             return ""
-        req = _http_request(ctx)
-        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
+        peer = _request_peer(ctx)
         presented = bool(_presented_header(ctx, AGENT_KEY_HEADER))
         why = ("a key that is not this name's" if presented else "no key") + (
             f" from {peer}" if peer else "")
@@ -2584,6 +2533,45 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             "that carries this name's key (`mcp-hub agent-key ensure`, then "
             "`mcp-hub rebind-url`, in the lane's folder on the machine that "
             "owns the name)."
+        )
+
+    def _memory_refusal(ctx: Context | None, project: str) -> str:
+        """"" when this caller may read or stage `project`'s memory files;
+        otherwise the refusal, after one agent_key_events row under the
+        project.
+
+        A memory file goes on to be loaded by every lane of the project, so
+        once the project has a KEYED lane the caller must prove it is one of
+        those (its bound session or its key), or be the verified operator.
+        An unkeyed lane's name proves nothing. A project with no keyed lane,
+        and a call with no network request, work as before.
+
+        NOT covered: a lane's project is what the lane says when it
+        registers, so a keyed stranger that registers under this project
+        passes, on the record, under its own name."""
+        if (ctx is None or _http_request(ctx) is None
+                or _agent_key_mode() == "off"):
+            return ""
+        conn = _get_db(db_path)
+        keyed = [r["name"] for r in conn.execute(
+            "SELECT a.name FROM agents a JOIN agent_keys k ON k.name = a.name "
+            "WHERE a.project = ? ORDER BY a.name", (project,),
+        )]
+        if not keyed or any(_proven_owner(ctx, name) for name in keyed):
+            return ""
+        presented = bool(_presented_header(ctx, AGENT_KEY_HEADER))
+        _note_key_event(
+            conn, project, "memory", "refused",
+            ("a key that is no lane's of this project" if presented
+             else "no key") + f" from {_request_peer(ctx) or 'no address'}")
+        # One line with a "/" before any tab: an older memory-import takes
+        # each line's first field for a file name, and skips one like this.
+        return (
+            "REFUSED: staged memory (memory-export/import/verify) of project "
+            f"'{' '.join(project.split())}' is for that project's own keyed "
+            "lanes, and this call proved to be none of them. Nothing was "
+            "read or changed. In the lane's folder run `mcp-hub agent-key "
+            f"ensure`, then try again; the key goes in {AGENT_KEY_HEADER}."
         )
 
     def _operator_wakes(ctx: Context | None, grade: str,
@@ -2764,6 +2752,16 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             from . import __version__ as pkg_version
         except Exception:  # noqa: BLE001
             pkg_version = "?"
+        # "ok" has to mean a lane can read its mail, so read what an inbox
+        # read needs. One row each: this is asked often.
+        fault = {}
+        try:
+            conn = _get_db(db_path)
+            conn.execute("SELECT read, offered_at FROM messages LIMIT 1").fetchone()
+            conn.execute("SELECT last_broadcast_seen_id, broadcast_offered_id "
+                         "FROM agents LIMIT 1").fetchone()
+        except sqlite3.Error as e:
+            fault = {"status": "error", "database": f"{type(e).__name__}: {e}"}
         return JSONResponse(
             {
                 "status": "ok",
@@ -2775,7 +2773,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime(_PROCESS_STARTED)
                 ),
                 "agents_bound": len(registry.names()),
-            }
+                **fault,
+            },
+            status_code=503 if fault else 200,
         )
 
     def touch_session(name: str, ctx: Context | None) -> None:
@@ -2849,7 +2849,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         if row is None:
             return
         _log_bind_diagnostic("touch_session", name, ctx.session)
-        registry.bind(name, ctx.session)
+        registry.bind(name, ctx.session, peer=_request_peer(ctx))
         # Clear is_idle — agent is in an interactive turn now. Conditional
         # on is_idle=1 to skip the no-op UPDATE for the steady-state path.
         result = conn.execute(
@@ -3090,10 +3090,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         unread DM queue in ts order — rule 1 composed with rules 3/4: a
         wake never surfaces its trigger ahead of earlier queued messages.
         Bodies are clipped exactly as live pushes always were; the Stop
-        drain plus delivery receipts own the rest."""
+        drain plus delivery receipts own the rest.
+
+        Mail a drain has already sent but nobody confirmed is carried by ONE
+        wake, in case that answer was lost; after it, only a drain shows it
+        again. A client that never confirms is not woken for the same pile."""
         unread = conn.execute(
-            """SELECT id, ts, from_agent, body, priority, attribution FROM messages
-               WHERE to_agent = ? AND read = 0 ORDER BY ts ASC""",
+            """SELECT id, ts, from_agent, body, priority, attribution, offered_at
+               FROM messages WHERE to_agent = ? AND read = 0
+                 AND (offered_at = 0 OR pushed_gen = '') ORDER BY ts ASC""",
             (to,),
         ).fetchall()
         lines = []
@@ -3125,6 +3130,14 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             conn.commit()
             if outcome.primary and unread:
                 _stamp_pushed(conn, [r["id"] for r in unread], to)
+            carried = [(r["id"],) for r in unread if r["offered_at"]]
+            if carried:
+                # '-' is no binding's generation: carried once, never taken
+                # for "delivered live".
+                conn.executemany(
+                    "UPDATE messages SET pushed_gen = '-' "
+                    "WHERE id = ? AND pushed_gen = ''", carried)
+                conn.commit()
             _log_wake(conn, to, reason, held_max)
         return outcome
 
@@ -3165,7 +3178,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             pass
         fired = 0
         rows = conn.execute(
-            "SELECT name, last_hold_wake_at, last_broadcast_seen_id "
+            "SELECT name, last_hold_wake_at, "
+            "MAX(last_broadcast_seen_id, broadcast_offered_id) AS bc_sent "
             "FROM agents"
         ).fetchall()
         for row in rows:
@@ -3174,12 +3188,17 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 continue
             if not registry.generation(name):
                 continue
+            # Offered but unconfirmed mail counts again once the offer itself
+            # is past the cap: that answer may have been lost on the way.
+            # Broadcasts already offered never fire (bc_sent); a drain shows
+            # them again.
             held_dm = conn.execute(
                 "SELECT COUNT(*) AS n, "
                 "SUM(CASE WHEN priority = 'urgent' THEN 1 ELSE 0 END) AS u "
                 "FROM messages WHERE to_agent = ? AND read = 0 "
-                "AND pushed_gen = '' AND ts < ? AND priority != 'low'",
-                (name, cutoff),
+                "AND pushed_gen = '' AND ts < ? AND offered_at < ? "
+                "AND priority != 'low'",
+                (name, cutoff, cutoff),
             ).fetchone()
             my_squads = _squads_of(conn, name, include_muted=False)
             ph = ",".join("?" * len(my_squads)) if my_squads else "NULL"
@@ -3190,7 +3209,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 f"FROM messages WHERE channel = ? "
                 f"AND id > ? AND ts < ? AND from_agent != ? "
                 f"AND (audience = '' OR audience IN ({ph}))",  # noqa: S608
-                (_BROADCAST_CHANNEL, row["last_broadcast_seen_id"] or 0,
+                (_BROADCAST_CHANNEL, row["bc_sent"] or 0,
                  cutoff, name, *my_squads),
             ).fetchone()
             # Rule 4a: only normal-or-above traffic fires the backstop.
@@ -3503,7 +3522,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 )
                 conn.commit()
             _log_bind_diagnostic("register", name, ctx.session)
-            registry.bind(name, ctx.session)
+            registry.bind(name, ctx.session, peer=_request_peer(ctx))
             if key_grade == "key-verified":
                 # The whole chain works for this lane (key claimed, key on
                 # its transport), so from now on the key is enforced.
@@ -4217,14 +4236,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         _record_msg_lineage(conn, broadcast_id, from_agent, squad=audience,
                             reply_ref=reply_ref)
 
-        # Always advance the sender's broadcast cursor past their own message.
-        # Without this, the sender sees their own broadcast surfaced on their
-        # next Stop-hook auto-pull (annoying — they wrote it).
-        conn.execute(
-            "UPDATE agents SET last_broadcast_seen_id = MAX(last_broadcast_seen_id, ?) "
-            "WHERE name = ?",
-            (broadcast_id, from_agent),
-        )
+        # The sender's cursor is NOT moved past its own message: that also
+        # skipped every broadcast it had not seen yet. The drain leaves a
+        # lane's own broadcasts out instead.
         conn.commit()
 
         # Card #59: low AND normal broadcasts go to the feed only; no wake.
@@ -4876,8 +4890,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
 
     @mcp.tool()
     def unread_ids(agent_name: str, ctx: Context | None = None) -> str:
-        """Count your unread direct messages, with their priority, without
-        reading or marking anything.
+        """Count your unread direct messages that no read has shown yet, with
+        their priority, without reading or marking anything.
 
         Args:
             agent_name: Your agent name.
@@ -4895,13 +4909,118 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         conn = _get_db(db_path)
         rows = conn.execute(
             "SELECT id, priority FROM messages WHERE to_agent = ? AND read = 0 "
-            "ORDER BY ts ASC, id ASC",
+            "AND offered_at = 0 ORDER BY ts ASC, id ASC",
             (agent_name,),
         ).fetchall()
         return json.dumps({
             "count": len(rows),
             "unread": [{"id": r["id"], "priority": r["priority"]} for r in rows],
         })
+
+    def _read_at_once(ctx: Context | None, drained: bool,
+                      confirms: bool) -> bool:
+        """True when sending mail to this caller also marks it read.
+
+        A call with no network request cannot lose its answer on the way. An
+        older Stop hook (`drained`: it alone passes compact or mark_idle)
+        cannot confirm, and offering it the same mail at every Stop would
+        never let its lane stop. Everyone else is OFFERED mail, which stays
+        unread until it is confirmed."""
+        return _http_request(ctx) is None or (drained and not confirms)
+
+    def _settle(conn: Any, agent: str) -> None:
+        """Mark read what was offered to `agent` AND is in the delivery
+        record (delivery_receipts), whichever way it got there: the lane's
+        own confirm, or the report of what its session file shows."""
+        done = conn.execute(
+            "SELECT m.id FROM messages m JOIN delivery_receipts d "
+            "ON d.message_id = m.id AND d.agent = m.to_agent "
+            "WHERE m.to_agent = ? AND m.read = 0 AND m.offered_at > 0",
+            (agent,),
+        ).fetchall()
+        if done:
+            conn.executemany("UPDATE messages SET read = 1 WHERE id = ?",
+                             [(r["id"],) for r in done])
+            conn.commit()
+        row = conn.execute(
+            "SELECT last_broadcast_seen_id AS seen, broadcast_offered_id AS sent "
+            "FROM agents WHERE name = ?", (agent,),
+        ).fetchone()
+        if row is None or row["sent"] <= row["seen"]:
+            return
+        # The cursor stops below the first broadcast that was sent and not
+        # confirmed, so confirming a later one never skips it.
+        squads = _squads_of(conn, agent, include_muted=False)
+        ph = ",".join("?" * len(squads)) if squads else "NULL"
+        first = conn.execute(
+            f"SELECT MIN(id) AS id FROM messages WHERE channel = ? "
+            f"AND id > ? AND id <= ? AND from_agent != ? "
+            f"AND (audience = '' OR audience IN ({ph})) "  # noqa: S608
+            f"AND NOT EXISTS (SELECT 1 FROM delivery_receipts d "
+            f"WHERE d.message_id = messages.id AND d.agent = ?)",
+            (_BROADCAST_CHANNEL, row["seen"], row["sent"], agent, *squads,
+             agent),
+        ).fetchone()["id"]
+        upto = row["sent"] if first is None else first - 1
+        if upto > row["seen"]:
+            conn.execute(
+                "UPDATE agents SET last_broadcast_seen_id = ? WHERE name = ?",
+                (upto, agent),
+            )
+            conn.commit()
+
+    def _repeat_note(agent: str, repeats: int) -> str:
+        """The footer under mail an earlier answer already carried."""
+        return (
+            f"({repeats} of these were sent before and never confirmed, so "
+            "they are shown again. A lane's Stop hook confirms by itself; "
+            f"any other client calls confirm_received('{agent}', refs) with "
+            "the refs above)"
+        )
+
+    @mcp.tool()
+    def confirm_received(
+        agent_name: str, refs: str, ctx: Context | None = None,
+    ) -> str:
+        """Confirm mail that get_messages or get_broadcasts_for_agent sent you,
+        so it is marked read and not shown again. The Stop hook does this by
+        itself; other clients call it after showing the mail.
+
+        Args:
+            agent_name: Your agent name.
+            refs: Message ids or hub.msg refs, comma-separated.
+        """
+        refusal = _reader_refusal(ctx, agent_name)
+        if refusal:
+            return refusal
+        conn = _get_db(db_path)
+        ids = _parse_receipt_report(refs) or set()
+        # Only what was really sent to this name: a confirm for anything else
+        # would hide mail nobody has seen.
+        sent = [
+            mid for mid in sorted(ids) if conn.execute(
+                "SELECT 1 FROM messages m WHERE m.id = ? AND ("
+                " (m.to_agent = ? AND m.offered_at > 0)"
+                " OR (m.channel = ? AND m.id <= (SELECT broadcast_offered_id"
+                "     FROM agents WHERE name = ?)))",
+                (mid, agent_name, _BROADCAST_CHANNEL, agent_name),
+            ).fetchone()
+        ]
+        if sent:
+            now = time.time()
+            conn.executemany(
+                "INSERT OR IGNORE INTO delivery_receipts "
+                "(message_id, agent, rendered_at) VALUES (?, ?, ?)",
+                [(mid, agent_name, now) for mid in sent],
+            )
+            conn.commit()
+            _settle(conn, agent_name)
+        # "gap": the coverage-gap notice, which has no message id.
+        if "gap" in (part.strip() for part in refs.split(",")):
+            conn.execute("UPDATE agents SET gap_notice = '' WHERE name = ?",
+                         (agent_name,))
+            conn.commit()
+        return f"confirmed {len(sent)} message(s)"
 
     @mcp.tool()
     def get_messages(
@@ -4911,9 +5030,12 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         mark_idle: bool = False,
         compact: bool = False,
         rendered_refs: str = "",
+        confirms: bool = False,
         ctx: Context | None = None,
     ) -> str:
-        """Get unread direct messages for this agent. Marks them as read.
+        """Get unread direct messages for this agent. They are marked read once
+        confirmed: by the Stop hook at the end of the turn, or by
+        confirm_received. Until then a repeat call shows them again.
 
         Args:
             agent_name: Your agent name.
@@ -4925,6 +5047,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                   hub.msg refs this caller's transcript proves it
                   rendered, comma-separated; "none" for an explicit
                   empty report. Omit only if you cannot report.
+            confirms: This caller calls confirm_received after showing the
+                  answer (the Stop hook).
         """
         # WHY bind=False matters for ephemeral clients (kept here rather
         # than in the docstring, which ships into every lane's context at
@@ -4995,43 +5119,59 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 [(mid, agent_name, now) for mid in receipt_ids],
             )
             conn.commit()
+        # What an earlier answer carried and is now proven shown is read
+        # before the scan, so it is not sent a second time.
+        _settle(conn, agent_name)
 
         # One-shot coverage-gap notice: queued at coming-online, delivered on
-        # the first drain after, then cleared. Delivered even with an empty
-        # queue — "nothing waiting" is exactly the claim a gap undermines.
+        # the first drain after, then cleared: at once, or for a caller that
+        # confirms when it does (it has no message id, so nothing else could
+        # prove it shown). Delivered even with an empty queue — "nothing
+        # waiting" is exactly the claim a gap undermines.
         gap_row = conn.execute(
             "SELECT gap_notice FROM agents WHERE name = ? AND gap_notice != ''",
             (agent_name,),
         ).fetchone()
         gap_notice = gap_row["gap_notice"] if gap_row else ""
-        if gap_notice:
+        if gap_notice and not confirms:
             conn.execute(
                 "UPDATE agents SET gap_notice = '' WHERE name = ?",
                 (agent_name,),
             )
             conn.commit()
 
-        rows = conn.execute(
-            """SELECT id, ts, from_agent, body, priority, pushed_gen, attribution FROM messages
+        # Never-offered mail is picked first, so new mail is not hidden behind
+        # a pile nobody confirms; what was picked is shown in time order.
+        rows = sorted(conn.execute(
+            """SELECT id, ts, from_agent, body, priority, pushed_gen, attribution,
+                      offered_at FROM messages
                WHERE to_agent = ? AND read = 0
-               ORDER BY ts ASC LIMIT ?""",
+               ORDER BY (offered_at > 0), ts ASC, id ASC LIMIT ?""",
             (agent_name, limit),
-        ).fetchall()
+        ).fetchall(), key=lambda r: (r["ts"], r["id"]))
 
         if not rows:
+            # The last_seen update above opened a transaction. Left open it
+            # keeps the write lock until the next commit on this connection.
+            conn.commit()
             return gap_notice
 
-        # Mark as read
-        ids = [r["id"] for r in rows]
-        placeholders = ",".join("?" * len(ids))
-        conn.execute(f"UPDATE messages SET read = 1 WHERE id IN ({placeholders})", ids)
+        # Mark as read, or as offered (_read_at_once says which).
+        at_once = _read_at_once(ctx, compact or mark_idle, confirms)
+        if at_once:
+            conn.executemany("UPDATE messages SET read = 1 WHERE id = ?",
+                             [(r["id"],) for r in rows])
+        else:
+            conn.executemany(
+                "UPDATE messages SET offered_at = ? WHERE id = ? "
+                "AND offered_at = 0", [(now, r["id"]) for r in rows])
         conn.commit()
 
         # compact mode (Stop hook): two independent economies.
         #  1. ALREADY-SEEN — the message was pushed to the very binding the
         #     agent still holds, so it was rendered live in their context.
         #     Reprinting the whole body is pure duplication; one line is
-        #     enough to confirm it's now marked read.
+        #     enough.
         #  2. BULK CAP — beyond the first few, bodies are summarised. A
         #     Stop-hook dump of a dozen long messages costs more context than
         #     the messages are worth, and the agent can always pull the full
@@ -5107,10 +5247,11 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             lines.append(f"[{ts}] **{r['from_agent']}**{_grade_tag(r)} ⟨{_msg_ref(r['id'])}⟩"
                          f"{prio_tag}: {_render_body(body)}")
         if compact and (seen_live or capped or clipped):
-            # Point at get_history, NOT get_messages: this very call marked
-            # these rows read, so a follow-up get_messages returns nothing.
-            # (The first version of this footer said get_messages — advice
-            # that the read-semantics test in this repo already disproved.)
+            # Point at get_history, NOT get_messages: these rows are read
+            # now, or will be as soon as the caller confirms them, and then a
+            # follow-up get_messages returns nothing. (The first version of
+            # this footer said get_messages — advice that the read-semantics
+            # test in this repo already disproved.)
             what = []
             if seen_live:
                 what.append(f"{seen_live} already surfaced live")
@@ -5119,9 +5260,13 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             if clipped:
                 what.append(f"{clipped} clipped at {COMPACT_FULL_BODY_CHARS} chars")
             lines.append(
-                f"({' and '.join(what)} — shortened to save context, and now "
-                f"marked read. Full text: get_history('{agent_name}'))"
+                f"({' and '.join(what)} — shortened to save context"
+                + (", and now marked read" if at_once else "")
+                + f". Full text: get_history('{agent_name}'))"
             )
+        repeats = sum(1 for r in rows if r["offered_at"])
+        if repeats and not at_once:
+            lines.append(_repeat_note(agent_name, repeats))
         if gap_notice:
             lines.insert(0, gap_notice)
         return "\n".join(lines)
@@ -5162,13 +5307,13 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         bind: bool = True,
         compact: bool = False,
         rendered_refs: str = "",
+        confirms: bool = False,
         ctx: Context | None = None,
     ) -> str:
-        """Get broadcasts this agent has not seen, and advance the cursor.
+        """Get broadcasts this agent has not seen.
 
-        Returns broadcasts newer than the agent's cursor, then bumps it —
-        so repeating the call returns nothing new. Same read-marks-seen
-        semantics as get_messages.
+        Like get_messages: they count as seen once confirmed, and until
+        then a repeat call shows them again.
 
         Args:
             agent_name: Your agent name (must be registered).
@@ -5179,6 +5324,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                   Nothing is dropped; the footer points at the full text.
             rendered_refs: Delivery-receipt report — same wire form and
                   semantics as get_messages.
+            confirms: As for get_messages.
         """
         # WHY THIS PRIMITIVE EXISTS (kept out of the docstring, which is
         # loaded into every lane at every session): without it, broadcasts
@@ -5215,8 +5361,6 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         if bind:
             touch_session(agent_name, ctx)
 
-        cursor = row["last_broadcast_seen_id"]
-
         # Record the caller's delivery receipts (idempotent with the
         # get_messages leg — the Stop hook reports the same list to both, so
         # a direct call to either tool alone still lands the record).
@@ -5228,6 +5372,12 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 [(mid, agent_name, time.time()) for mid in receipt_ids],
             )
             conn.commit()
+        _settle(conn, agent_name)
+        sent = conn.execute(
+            "SELECT last_broadcast_seen_id AS seen, broadcast_offered_id AS upto "
+            "FROM agents WHERE name = ?", (agent_name,),
+        ).fetchone()
+        cursor = sent["seen"]
 
         # -- promote the pending push, but only against evidence -------------
         #
@@ -5273,10 +5423,13 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # low-priority broadcast, which never pushes) sitting BELOW a pushed
         # one was absorbed unseen. The record makes the per-row question
         # answerable, so the range guess retires with the clients that need it.
+        # It is also only for a caller that reads at once: for any other, the
+        # guess would skip what was offered and never confirmed.
+        at_once = _read_at_once(ctx, compact, confirms)
         pending = row["broadcast_pending_id"] or 0
         pending_gen = row["broadcast_pending_gen"] or ""
         if (
-            receipt_ids is None
+            receipt_ids is None and at_once
             and pending > cursor
             and pending_gen and gen_now and pending_gen == gen_now
             and not wake_render_unproven
@@ -5298,43 +5451,53 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # THE FENCE MUST BE READ BEFORE THE SCAN. Do not "simplify" this by
         # moving it down next to the code that uses it.
         #
-        # These tools are sync defs, so FastMCP runs them on a threadpool, and
-        # _get_db hands out THREAD-LOCAL connections — each statement is its own
-        # autocommit transaction, and a later statement sees other threads'
-        # commits that an earlier one did not. Reading MAX(id) AFTER the row
-        # scan therefore absorbs any broadcast that committed in between: the
-        # cursor advances past a row this call never returned, and since every
-        # future catch-up asks for id > cursor, that row can never be offered
-        # again. Silent message loss — the mark-read-on-push class, the worst
-        # bug in this hub's history — and catch-up is exactly the path the
-        # unbound, drifted agent depends on, so live push does not cover it.
-        #
-        # Reading it first makes every interleaving correct without depending
-        # on isolation semantics at all: anything committing later has an id
-        # above the fence, so it simply stays unabsorbed for the next call.
+        # Tools that are plain functions run one at a time on the hub's event
+        # loop (mcp 1.30.0; an older comment here said a threadpool), but
+        # another process can write to this file, and each statement sees
+        # what was committed before it. Reading MAX(id) AFTER the row scan
+        # would absorb a broadcast that landed in between: the cursor moves
+        # past a row this call never returned, and since every future
+        # catch-up asks for id > cursor, it is never offered again. Reading
+        # it first makes every order of events correct: anything later has an
+        # id above the fence and is left for the next call.
         fence = conn.execute(
             "SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE channel = ?",
             (_BROADCAST_CHANNEL,),
         ).fetchone()["m"]
 
+        # Two scans, new first: broadcasts never sent to this lane, then the
+        # ones sent and not confirmed, so a pile nobody confirms cannot hide
+        # news. For a caller that reads at once the second scan is empty.
+        # The lane's own broadcasts are never its news.
+        #
         # The IN list is built from the membership rather than parameterised as
         # one value, so an agent in three squads catches up on all three.
+        offered = cursor if at_once else max(cursor, sent["upto"])
         placeholders = ",".join("?" * len(my_squads)) if my_squads else "NULL"
-        rows = conn.execute(
-            f"""SELECT id, ts, from_agent, body, priority, attribution FROM messages
-               WHERE channel = ? AND id > ?
-                 AND (audience = '' OR audience IN ({placeholders}))
-               ORDER BY id ASC LIMIT ?""",  # noqa: S608 - placeholders are '?' only
-            (_BROADCAST_CHANNEL, cursor, *my_squads, limit),
-        ).fetchall()
 
-        # Advance cursor to the max id we're returning. Atomic with the read
-        # — if the agent's Stop hook crashes after this commit, the cursor
-        # is already advanced, mirroring how get_messages marks DMs read on
-        # consume.
+        def _scan(above: int, upto: int, most: int) -> list[Any]:
+            return conn.execute(
+                f"""SELECT id, ts, from_agent, body, priority, attribution
+                   FROM messages
+                   WHERE channel = ? AND id > ? AND id <= ? AND from_agent != ?
+                     AND (audience = '' OR audience IN ({placeholders}))
+                   ORDER BY id ASC LIMIT ?""",  # noqa: S608 - '?' only
+                (_BROADCAST_CHANNEL, above, upto, agent_name, *my_squads, most),
+            ).fetchall()
+
+        fresh = _scan(offered, fence, limit)
+        repeats = []
+        if offered > cursor:
+            repeats = _scan(cursor, offered,
+                            limit - len(fresh) if limit >= 0 else limit)
+        rows = repeats + fresh
+
+        # Move up to the max NEW id we're returning: the cursor itself for a
+        # caller that reads at once, else the offered mark (_settle moves the
+        # cursor when the lane confirms).
         #
         # TRAILING FILTERED ROWS need absorbing separately, and this is why the
-        # advance now happens BEFORE the empty return rather than after it.
+        # advance happens BEFORE the empty return rather than after it.
         # Advancing only to the max id RETURNED means a filtered row is skipped
         # past only when some visible row happens to lie beyond it. A
         # team-scoped broadcast is usually the NEWEST row at send time, so
@@ -5344,19 +5507,22 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         # team later would dump every historical row above the stall point
         # into their context at once.
         #
-        # Guarded on len(rows) < limit, which is what proves the scan reached
+        # Guarded on len(fresh) < limit, which is what proves the scan reached
         # the end of the feed rather than being cut short by LIMIT. When LIMIT
         # did cut it short there may be visible rows further on, and absorbing
         # the fence would skip them — a silent message loss, which is strictly
         # worse than the stall being fixed. Those tails are absorbed by the
         # next call instead. Filtered rows BETWEEN visible ones need nothing:
         # returned-max already covers them.
-        advance_to = max((r["id"] for r in rows), default=0)
-        if len(rows) < limit:
+        advance_to = max((r["id"] for r in fresh), default=0)
+        if len(fresh) < limit:
             advance_to = max(advance_to, fence)
-        if advance_to > cursor:
+        if advance_to > offered:
+            # With nothing to show there is nothing to confirm either.
+            column = ("last_broadcast_seen_id" if at_once or not rows
+                      else "broadcast_offered_id")
             conn.execute(
-                "UPDATE agents SET last_broadcast_seen_id = ? WHERE name = ?",
+                f"UPDATE agents SET {column} = ? WHERE name = ?",  # noqa: S608
                 (advance_to, agent_name),
             )
             conn.commit()
@@ -5413,7 +5579,8 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                          f"{prio_tag}: {_render_body(body)}")
         if compact and (seen_live or capped or clipped):
             # Point at get_history('#general'), not get_broadcasts_for_agent:
-            # this very call advanced the cursor, so a repeat returns nothing.
+            # the cursor has moved, or moves when the caller confirms, and
+            # then a repeat returns nothing.
             # (Same read-semantics trap the get_messages footer already hit.)
             what = []
             if seen_live:
@@ -5423,9 +5590,12 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             if clipped:
                 what.append(f"{clipped} clipped at {COMPACT_FULL_BODY_CHARS} chars")
             lines.append(
-                f"({' and '.join(what)} — shortened to save context, and the "
-                f"cursor is advanced. Full text: get_history('#general'))"
+                f"({' and '.join(what)} — shortened to save context"
+                + (", and the cursor is advanced" if at_once else "")
+                + ". Full text: get_history('#general'))"
             )
+        if repeats:
+            lines.append(_repeat_note(agent_name, len(repeats)))
         return "\n".join(lines)
 
     # -- Decision cards (operator-triage currency, 2026-07-26) ---------------
@@ -5914,22 +6084,29 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                    WHERE channel = ? ORDER BY ts DESC LIMIT ?""",
                 (channel, limit),
             ).fetchall()
-        elif pair is not None:
-            marks = ",".join("?" * len(pair))
-            rows = conn.execute(
-                f"""SELECT id, ts, from_agent, to_agent, channel, body, attribution FROM messages
-                   WHERE (from_agent = ? AND to_agent IN ({marks}))
-                      OR (to_agent = ? AND from_agent IN ({marks}))
-                   ORDER BY ts DESC LIMIT ?""",
-                (agent_or_channel, *pair, agent_or_channel, *pair, limit),
-            ).fetchall()
         else:
-            rows = conn.execute(
-                """SELECT id, ts, from_agent, to_agent, channel, body, attribution FROM messages
-                   WHERE from_agent = ? OR to_agent = ?
-                   ORDER BY ts DESC LIMIT ?""",
-                (agent_or_channel, agent_or_channel, limit),
-            ).fetchall()
+            # Two short reads, not one `from = ? OR to = ?`: SQLite answers
+            # the OR by collecting every message the name ever had and
+            # sorting the lot. Each side here stops after `limit` rows, and
+            # the newest `limit` of the two together are the newest overall.
+            # Keyed by id, so a message to oneself is there once.
+            found: dict[int, Any] = {}
+            for mine, theirs in (("from_agent", "to_agent"),
+                                 ("to_agent", "from_agent")):
+                other = ""
+                if pair is not None:
+                    other = f"AND {theirs} IN ({','.join('?' * len(pair))})"
+                for r in conn.execute(
+                    f"""SELECT id, ts, from_agent, to_agent, channel, body, attribution
+                       FROM messages WHERE {mine} = ? {other}
+                       ORDER BY ts DESC, id DESC LIMIT ?""",  # noqa: S608 - fixed names, '?' marks
+                    (agent_or_channel, *(pair or ()), limit),
+                ):
+                    found[r["id"]] = r
+            rows = sorted(found.values(), key=lambda r: (r["ts"], r["id"]),
+                          reverse=True)
+            if limit >= 0:
+                rows = rows[:limit]
 
         if not rows:
             return "No message history."
@@ -6809,6 +6986,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         """
         if not project or not filename:
             return "memory_put requires project and filename"
+        refusal = _memory_refusal(ctx, project)
+        if refusal:
+            return refusal
         # W1.3: provenance may be OMITTED (empty stays legal — the export
         # path predates the field), but a bound session may not FORGE it.
         # Gating the empty assertion would refuse every provenance-less
@@ -6833,11 +7013,14 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         return f"staged {project}/{filename} ({len(content)} chars)"
 
     @mcp.tool()
-    def memory_list(project: str) -> str:
+    def memory_list(project: str, ctx: Context | None = None) -> str:
         """List memory files staged for `project` (one per line:
         `filename\\tsize\\torigin_agent\\tupdated_iso\\tsha256_16`), or '' if
         none. The truncated content hash lets clients verify local files
         against the staged set without downloading them (memory-verify)."""
+        refusal = _memory_refusal(ctx, project)
+        if refusal:
+            return refusal
         conn = _get_db(db_path)
         rows = conn.execute(
             "SELECT filename, content, origin_agent, updated_ts "
@@ -6857,9 +7040,14 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         return "\n".join(lines)
 
     @mcp.tool()
-    def memory_get(project: str, filename: str) -> str:
+    def memory_get(
+        project: str, filename: str, ctx: Context | None = None,
+    ) -> str:
         """Fetch one staged memory file's content (raw). Empty string if the
         (project, filename) pair isn't staged."""
+        refusal = _memory_refusal(ctx, project)
+        if refusal:
+            return refusal
         conn = _get_db(db_path)
         row = conn.execute(
             "SELECT content FROM memory_files WHERE project = ? AND filename = ?",
@@ -6974,6 +7162,38 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         return (f"{len(items)} (live {len(items) - dead}, "
                 f"terminated-but-held {dead})")
 
+    def _claim_check(
+        ctx: Context | None, name: str, peer: str,
+    ) -> tuple[str, str]:
+        """(verdict, detail) for a FIRST claim of `name` from `peer`.
+
+        The first claim wins the name's key, so while the lane is live the
+        claim must come from a machine one of its sessions came from.
+        `refused` needs BOTH sides to be addresses that name a machine: with
+        either one missing, or a proxy's, the claim goes through as
+        `claimed-unchecked`, so a wrong setting shuts no lane out.
+
+        NOT covered: lanes on one machine share an address, so a stranger on
+        that machine passes; and a lane with no live session has no address
+        to compare. Both are undone with `reset_agent_key`."""
+        said = f"from {peer or 'no address'}"
+        live = [s for s in registry.sessions(name) if _can_deliver_push(s)]
+        if not live:
+            return "claimed", f"{said}; no live session"
+        if _verify_operator(ctx, "operator") == ("operator-verified", ""):
+            return "claimed", f"{said}; by the operator"
+        homes = sorted({registry.peer(s) for s in live})
+        said += "; live session from " + ", ".join(
+            h or "no address" for h in homes)
+        mine = _machine_address(peer)
+        theirs = [_machine_address(h) for h in homes]
+        if mine is not None and mine in theirs:
+            return "claimed", said
+        if mine is None or any(
+                t is None or t.version != mine.version for t in theirs):
+            return "claimed-unchecked", said
+        return "refused", said
+
     @mcp.tool()
     def claim_agent_key(name: str, ctx: Context | None = None) -> str:
         """CLI ONLY (`mcp-hub agent-key ensure`); never call this from a
@@ -6985,7 +7205,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         answer costs nothing. A caller that sends none is minted one, shown
         exactly once. Any other second claim is refused and recorded as a
         claim conflict, which is how a squatted name surfaces before
-        enforcement is switched on.
+        enforcement is switched on. A live lane's first claim must come from
+        a machine it is running on (`_claim_check`); every claim, accepted or
+        refused, is logged with its address.
         """
         if ctx is not None and is_interactive_client(ctx.session):
             return (
@@ -7020,8 +7242,7 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             f"above). Present it as {AGENT_KEY_HEADER}."
         )
         conn = _get_db(db_path)
-        req = _http_request(ctx) if ctx is not None else None
-        peer = str(getattr(getattr(req, "client", None), "host", "") or "")
+        peer = _request_peer(ctx)
         held = conn.execute(
             "SELECT key_hash FROM agent_keys WHERE name = ?", (name,)
         ).fetchone()
@@ -7044,6 +7265,16 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 f"REFUSED: the key sent for '{name}' is already another "
                 "name's. One key, one name. Nothing was stored."
             )
+        verdict, where = _claim_check(ctx, name, peer)
+        if verdict == "refused":
+            _note_key_event(conn, name, "claim", verdict, where)
+            return (
+                f"REFUSED: '{name}' is a live lane, and this claim came from "
+                "a different machine. Nothing was stored. Run `mcp-hub "
+                "agent-key ensure` on the machine the lane runs on. If the "
+                "lane has moved here, close its old session first, or ask "
+                "the operator to claim it."
+            )
         existed = conn.execute(
             "SELECT 1 FROM agents WHERE name = ?", (name,)
         ).fetchone() is not None
@@ -7053,8 +7284,14 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
             (name, key_hash, time.time(), int(existed), peer),
         )
         conn.commit()
-        logger.info("agent-key claimed: %s (existed=%s, peer=%s)",
-                    name, existed, peer or "local")
+        # The key's own row is the lasting record of an accepted claim: name,
+        # time and address (claim_peer). Only one that could not be checked
+        # is an event as well.
+        where += f"; {'known' if existed else 'new'} name"
+        if verdict == "claimed":
+            logger.info("agent-key claimed: %s (%s)", name, where)
+        else:
+            _note_key_event(conn, name, "claim", verdict, where)
         if offered:
             return accepted
         return (
@@ -7078,11 +7315,15 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
                 f"({OPERATOR_TOKEN_HEADER}). Nothing was changed."
             )
         conn = _get_db(db_path)
-        cur = conn.execute("DELETE FROM agent_keys WHERE name = ?", (name,))
-        conn.commit()
-        if not cur.rowcount:
+        held = conn.execute(
+            "SELECT claim_peer FROM agent_keys WHERE name = ?", (name,)
+        ).fetchone()
+        if held is None:
             return f"'{name}' holds no agent key; nothing to reset."
-        logger.warning("agent-key reset: %s", name)
+        conn.execute("DELETE FROM agent_keys WHERE name = ?", (name,))
+        conn.commit()
+        logger.warning("agent-key reset: %s (it was claimed from %s)", name,
+                       held["claim_peer"] or "no address")
         return (
             f"Reset '{name}': its key is forgotten and the name can be "
             "claimed again (`mcp-hub agent-key ensure --force` on its machine)."

@@ -50,6 +50,7 @@ SEAT_ALLOWED_TOOLS = (
     "mcp__hub__get_messages",
     "mcp__hub__get_broadcasts",
     "mcp__hub__get_broadcasts_for_agent",
+    "mcp__hub__confirm_received",
     "mcp__hub__get_channel_messages",
     "mcp__hub__get_history",
     "mcp__hub__send",

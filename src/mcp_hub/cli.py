@@ -502,6 +502,31 @@ async def _session_start_task_read(hub_url: str, agent_name: str) -> dict[str, A
             return await _read_lane_tasks(session, agent_name)
 
 
+CONFIRM_TIMEOUT_S = 5.0
+
+
+def _arrived_refs(messages_text: str, broadcasts_text: str) -> str:
+    """What confirm_received is told: the ids in the two drained texts, plus
+    "gap" when the coverage-gap notice (it has no id) heads the first."""
+    from mcp_hub import receipts
+
+    refs = [str(i) for i in sorted(
+        receipts._refs_in(messages_text) | receipts._refs_in(broadcasts_text))]
+    if "Coverage gap" in messages_text.split("\n", 1)[0]:
+        refs.append("gap")
+    return ",".join(refs)
+
+
+async def _call(session: Any, tool: str, args: dict[str, Any]) -> Any:
+    """`session.call_tool`, raising when the tool failed. The client raises
+    only for a lost connection: a tool that failed answers normally, marked
+    isError, and its error text would pass for mail."""
+    result = await session.call_tool(tool, args)
+    if getattr(result, "isError", False):
+        raise RuntimeError(f"{tool}: {_extract_text(result)}")
+    return result
+
+
 async def _query_hub(
     hub_url: str, agent_name: str, project: str = "", card: str = "",
     decided: str = "", rendered_refs: str = "",
@@ -510,10 +535,11 @@ async def _query_hub(
     """Connect to the hub, return (dm_text, broadcast_text, is_online).
 
     - `dm_text` is the rendered output of `get_messages` (empty if no unread).
-    - `broadcast_text` is the rendered output of `get_broadcasts_for_agent`,
-      which atomically returns broadcasts since the agent's per-agent cursor
-      and advances the cursor (so subsequent calls don't re-deliver). Empty
-      string if no unseen broadcasts.
+    - `broadcast_text` is the rendered output of `get_broadcasts_for_agent`:
+      the broadcasts since the agent's own cursor. Empty string if none.
+    - Both answers only OFFER their messages. The last call of the session,
+      confirm_received, names what arrived here, and that is what marks it
+      read, so an answer lost on the way is sent again at the next Stop.
     - `is_online` is True when the agent's name appears in `list_agents`
       (status='online' / 🟢). Deliberately NOT keyed on the ⚡ marker — see
       the inline note below on why ⚡ is the wrong signal for the rebind nag.
@@ -525,10 +551,10 @@ async def _query_hub(
     from mcp.client.streamable_http import streamablehttp_client
 
     # ⭐ DRAINED TEXT IS NEVER THROWN AWAY (audit 2026-10-13, MH-H2).
-    # get_messages marks rows read on the hub BEFORE this function returns,
-    # so any failure after it (the broadcast leg, list_agents, or the client
-    # context's own exit during a hub restart) used to raise past the text
-    # and the caller printed nothing: read, and never shown. Each later leg
+    # An older hub marks rows read as it sends them, and this one once we
+    # confirm, so a failure after the drain (the broadcast leg, list_agents,
+    # or the client context's own exit during a hub restart) must not raise
+    # past the text: read, and never shown. Each later leg
     # is guarded on its own, and an exception on the way out is swallowed
     # once there is drained text to hand back. Before the drain lands, a
     # failure still raises, exactly as before: nothing has been consumed.
@@ -573,48 +599,55 @@ async def _query_hub(
                     "bind": False,
                     "mark_idle": True,
                     "compact": True,
+                    # Kept in every retry below: without it the hub takes this
+                    # for an older hook and marks read as it sends. An older
+                    # hub ignores the argument.
+                    "confirms": True,
                 }
                 if rendered_refs:
                     msg_args["rendered_refs"] = rendered_refs
                 try:
-                    messages_result = await session.call_tool("get_messages", msg_args)
+                    messages_result = await _call(session, "get_messages", msg_args)
                 except Exception:  # noqa: BLE001
                     try:
                         msg_args.pop("rendered_refs", None)
-                        messages_result = await session.call_tool(
-                            "get_messages", msg_args
+                        messages_result = await _call(
+                            session, "get_messages", msg_args
                         )
                     except Exception:  # noqa: BLE001
                         msg_args.pop("compact")
-                        messages_result = await session.call_tool(
-                            "get_messages", msg_args
+                        messages_result = await _call(
+                            session, "get_messages", msg_args
                         )
                 # compact=True mirrors the DM economy onto broadcasts (they were
                 # the unclipped half of the Stop-hook context tax).
-                bc_args = {"agent_name": agent_name, "bind": False, "compact": True}
+                bc_args = {"agent_name": agent_name, "bind": False,
+                           "compact": True, "confirms": True}
                 if rendered_refs:
                     bc_args["rendered_refs"] = rendered_refs
                 try:
-                    broadcasts_result = await session.call_tool(
-                        "get_broadcasts_for_agent", bc_args
+                    broadcasts_result = await _call(
+                        session, "get_broadcasts_for_agent", bc_args
                     )
                 except Exception:  # noqa: BLE001
                     try:
                         bc_args.pop("rendered_refs", None)
-                        broadcasts_result = await session.call_tool(
-                            "get_broadcasts_for_agent", bc_args
+                        broadcasts_result = await _call(
+                            session, "get_broadcasts_for_agent", bc_args
                         )
                     except Exception:  # noqa: BLE001
                         bc_args.pop("compact")
                         try:
-                            broadcasts_result = await session.call_tool(
-                                "get_broadcasts_for_agent", bc_args
+                            broadcasts_result = await _call(
+                                session, "get_broadcasts_for_agent", bc_args
                             )
-                        except Exception:  # noqa: BLE001
-                            # The DMs are already marked read: losing them to a
-                            # broadcast failure is the MH-H2 loss. Broadcasts
-                            # keep their cursor, so the next Stop gets them.
+                        except Exception as e:  # noqa: BLE001
+                            # The DMs did arrive, and are shown and confirmed
+                            # without the broadcasts (MH-H2). Those stay
+                            # unconfirmed, so the next Stop gets them.
                             broadcasts_result = None
+                            print(f"mcp-hub stop-hook: broadcasts not read: {e}",
+                                  file=sys.stderr)
                 card_notice = ""  # card leg retired; the slot stays for callers
 
                 # F14 evidence leg: what this turn said, for evidence(lane).
@@ -630,7 +663,7 @@ async def _query_hub(
                         pass
 
                 try:
-                    agents_result = await session.call_tool("list_agents", {})
+                    agents_result = await _call(session, "list_agents", {})
                 except Exception:  # noqa: BLE001
                     agents_result = None   # unknown, NOT offline: see below
 
@@ -644,6 +677,21 @@ async def _query_hub(
                             task_req.get("budget", STOP_TASK_READ_S))
                     except Exception:  # noqa: BLE001
                         task_req["result"] = "error"
+
+                # LAST: confirm what arrived here. If this never lands, the
+                # cost is one repeat; the session file usually saves even
+                # that (receipts.py reads it at the next Stop).
+                arrived = _arrived_refs(_extract_text(messages_result),
+                                        _extract_text(broadcasts_result))
+                if arrived:
+                    try:
+                        await asyncio.wait_for(
+                            session.call_tool(
+                                "confirm_received",
+                                {"agent_name": agent_name, "refs": arrived}),
+                            CONFIRM_TIMEOUT_S)
+                    except Exception:  # noqa: BLE001
+                        pass
     except Exception:  # noqa: BLE001
         if messages_result is None and broadcasts_result is None:
             raise
@@ -761,9 +809,12 @@ _LIVE_LINE_RE = re.compile(
 )
 # The render's own footer, and the section headers the spool writes: read as
 # STRUCTURE, never as items. Only these exact shapes; anything else fails open.
+# The middle part is what a hub says that marks mail read as it sends it; to a
+# caller that confirms, as this one does, it says nothing there.
 _COMPACT_FOOTER_RE = re.compile(
-    r"^\(\d+ already surfaced live — shortened to save context, and now "
-    r"marked read\. Full text: get_history\('[^']*'\)\)$"
+    r"^\(\d+ already surfaced live — shortened to save context"
+    r"(?:, and now marked read|, and the cursor is advanced)?"
+    r"\. Full text: get_history\('[^']*'\)\)$"
 )
 _SECTION_HEADERS = frozenset({
     "**Direct messages:**",
@@ -1780,6 +1831,10 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
                     "content": p.read_text(encoding="utf-8"),
                     "from_agent": name,
                 })
+                if _is_refusal(result):
+                    # No twin is told: there is no new snapshot to pull.
+                    print(f"!! {p.name}: {result}", file=sys.stderr)
+                    return 1
                 print(f"  {p.name}: {result}")
 
             # Twin notification — reuse send()'s full wake semantics rather
@@ -1810,6 +1865,7 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
 
 async def _memory_import(
     hub_url: str,
+    name: str,
     project: str,
     cwd: str,
     *,
@@ -1822,7 +1878,9 @@ async def _memory_import(
 
     mem_dir = _claude_memory_dir(cwd)
 
-    async with streamablehttp_client(_ephemeral_hub_url(hub_url), timeout=15) as (read, write, _):
+    async with streamablehttp_client(
+        _ephemeral_hub_url(hub_url), timeout=15, **_with_agent_key(name)
+    ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
 
@@ -1830,11 +1888,17 @@ async def _memory_import(
                 return _extract_text(await session.call_tool(tool, args)) or ""
 
             listing = await call("memory_list", {"project": project})
+            if _is_refusal(listing):
+                print(f"!! {listing}", file=sys.stderr)
+                return 1
             entries = [ln.split("\t") for ln in listing.splitlines() if ln.strip()]
             if not entries:
                 print(f"nothing staged on the hub for {project}")
                 return 0
 
+            # Nothing is written until every file has been fetched: a
+            # refusal halfway leaves this machine's memory as it was.
+            fetched: dict[str, str] = {}
             imported: list[str] = []
             skipped: list[str] = []
             identical = 0
@@ -1849,6 +1913,9 @@ async def _memory_import(
                     staged_index = await call(
                         "memory_get", {"project": project, "filename": fname}
                     )
+                    if _is_refused_file(staged_index, staged_hash):
+                        print(f"!! {staged_index}", file=sys.stderr)
+                        return 1
                     continue  # merged below, never bulk-written
                 target = mem_dir / fname
                 if target.exists() and not force:
@@ -1868,9 +1935,16 @@ async def _memory_import(
                 content = await call(
                     "memory_get", {"project": project, "filename": fname}
                 )
-                mem_dir.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                if _is_refused_file(content, staged_hash):
+                    print(f"!! {content}", file=sys.stderr)
+                    return 1
+                fetched[fname] = content
                 imported.append(fname)
+
+    if fetched:
+        mem_dir.mkdir(parents=True, exist_ok=True)
+    for fname, content in fetched.items():
+        (mem_dir / fname).write_text(content, encoding="utf-8")
 
     # MEMORY.md handling — the index Claude loads each session.
     # Default: MERGE (append staged lines whose linked file isn't already
@@ -1917,6 +1991,12 @@ async def _memory_import(
     return 0
 
 
+def _is_refused_file(content: str, staged_hash: str | None) -> bool:
+    """The hub answered with a refusal instead of the file. A file whose own
+    text opens with those words still matches the hash the listing gave."""
+    return _is_refusal(content) and _text_digest(content) != staged_hash
+
+
 def _text_digest(text: str) -> str:
     """Truncated sha256 of TEXT content — mirrors the server's memory_list
     hash. Computed on decoded text (not raw bytes) so CRLF/LF differences
@@ -1925,7 +2005,9 @@ def _text_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-async def _memory_verify(hub_url: str, project: str, cwd: str) -> int:
+async def _memory_verify(
+    hub_url: str, name: str, project: str, cwd: str,
+) -> int:
     """Compare local memory files against the hub's staged set by hash.
 
     Exit 0 = every staged file exists locally with identical content (the
@@ -1937,11 +2019,17 @@ async def _memory_verify(hub_url: str, project: str, cwd: str) -> int:
 
     mem_dir = _claude_memory_dir(cwd)
 
-    async with streamablehttp_client(_ephemeral_hub_url(hub_url), timeout=15) as (read, write, _):
+    async with streamablehttp_client(
+        _ephemeral_hub_url(hub_url), timeout=15, **_with_agent_key(name)
+    ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.call_tool("memory_list", {"project": project})
             listing = _extract_text(result) or ""
+
+    if _is_refusal(listing):
+        print(f"!! {listing}", file=sys.stderr)
+        return 1
 
     staged: dict[str, str] = {}
     for ln in listing.splitlines():
@@ -1985,9 +2073,9 @@ def memory_verify_command(args: argparse.Namespace) -> int:
     resolved = _resolve_for_memory(args)
     if resolved is None:
         return 1
-    _name, project, cwd = resolved
+    name, project, cwd = resolved
     print(f"verifying local memory against staged set for {project}")
-    return asyncio.run(_memory_verify(args.hub_url, project, cwd))
+    return asyncio.run(_memory_verify(args.hub_url, name, project, cwd))
 
 
 def _resolve_for_memory(args: argparse.Namespace) -> tuple[str, str, str] | None:
@@ -2019,11 +2107,12 @@ def memory_import_command(args: argparse.Namespace) -> int:
     resolved = _resolve_for_memory(args)
     if resolved is None:
         return 1
-    _name, project, cwd = resolved
+    name, project, cwd = resolved
     print(f"importing memory for {project}")
     return asyncio.run(
         _memory_import(
             args.hub_url,
+            name,
             project,
             cwd,
             force=args.force,

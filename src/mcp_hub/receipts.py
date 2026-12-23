@@ -113,12 +113,73 @@ def _refs_in(text: str) -> set[int]:
     return ids
 
 
+_DRAIN_TOOLS = ("get_messages", "get_broadcasts_for_agent")
+
+
+def _drain_texts(rec: dict, drain_calls: set[str]) -> list[str]:
+    """The drained inbox text this record put into the conversation.
+    `drain_calls` collects the ids of the lane's own drain calls as they are
+    met; a call always comes before its answer."""
+    kind = rec.get("type")
+    if kind == "attachment":
+        att = rec.get("attachment") or {}
+        if (att.get("type") == "hook_additional_context"
+                and att.get("hookEvent") == "Stop"):
+            content = att.get("content")
+            parts = content if isinstance(content, list) else [content]
+            return [p for p in parts if isinstance(p, str)]
+        return []
+    content = (rec.get("message") or {}).get("content")
+    if kind == "user" and isinstance(content, str):
+        # The older Stop shape: the block's reason, fed back as a record the
+        # client writes itself (isMeta), never something a person typed.
+        if rec.get("isMeta") and content.startswith("Stop hook feedback:"):
+            return [content]
+        return []
+    if not isinstance(content, list):
+        return []
+    texts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if kind == "assistant" and block.get("type") == "tool_use":
+            server, _, tool = str(block.get("name")).rpartition("__")
+            if server.startswith("mcp__") and tool in _DRAIN_TOOLS:
+                drain_calls.add(str(block.get("id")))
+        elif (kind == "user" and block.get("type") == "tool_result"
+                and block.get("tool_use_id") in drain_calls):
+            answer = block.get("content")
+            parts = answer if isinstance(answer, list) else [
+                {"type": "text", "text": answer}]
+            for part in parts:
+                text = part.get("text") if isinstance(part, dict) else None
+                if isinstance(text, str):
+                    texts.append(_unwrapped(text))
+    return texts
+
+
+def _unwrapped(text: str) -> str:
+    """A tool answer is recorded as `{"result": "<text>"}`, or as itself."""
+    try:
+        result = json.loads(text).get("result")
+    except (ValueError, AttributeError):
+        return text
+    return result if isinstance(result, str) else text
+
+
 def rendered_message_ids(
     transcript_path: str | None, window: int = TRANSCRIPT_WINDOW
 ) -> list[int]:
     """Message ids whose full render provably entered this transcript.
 
-    Only `type: "user"` records count — the queue-lifecycle records carry
+    Two kinds of record count. A live push: a `type: "user"` record or a
+    `queued_command` attachment holding the `<channel>` tag. A drain: the
+    context a Stop hook handed over, or the answer to the lane's own
+    get_messages / get_broadcasts_for_agent call, matched to that call by its
+    id. The same text in any other tool's output is not evidence: a grep of a
+    log shows a message to nobody.
+
+    The queue-lifecycle records carry
     identical content and prove only that the notification reached the
     client, not that the agent ever saw it (shadow.py's founding
     distinction). Never raises: any unreadable or unparseable state returns
@@ -131,8 +192,10 @@ def rendered_message_ids(
     reprinted in full at the next drain.
     """
     ids: set[int] = set()
+    drain_calls: set[str] = set()
     for line in _tail(transcript_path, window).split("\n"):
-        if "<channel" not in line:
+        if ("<channel" not in line and "hub.msg/1?id=" not in line
+                and not any(tool in line for tool in _DRAIN_TOOLS)):
             continue
         try:
             rec = json.loads(line)
@@ -141,6 +204,8 @@ def rendered_message_ids(
         if rec.get("isSidechain"):
             # A subagent's context is not the agent's context.
             continue
+        for text in _drain_texts(rec, drain_calls):
+            ids |= _refs_in(text)
         content: object = None
         if rec.get("type") == "user":
             content = (rec.get("message") or {}).get("content")
