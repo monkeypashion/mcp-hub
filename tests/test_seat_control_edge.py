@@ -56,15 +56,24 @@ def _ok_capture(pane: str = "● ready\n> ") -> list[tuple[list[str], int, str]]
     return [(["tmux", "-L", "squad", "capture-pane"], 0, pane)]
 
 
+# Claude's own footer: the edge types only where it is on the screen.
+FOOT = "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+BOX = "● ready\n❯ " + FOOT
+
+
+def _typed(text: str) -> str:
+    return f"● ready\n❯ {text}" + FOOT
+
+
 def _submitted(text: str) -> list[str]:
-    """Before/after frames for a prompt that SUBMITTED: the text appears as
-    a transcript line and the input box (the last ❯ line) is empty."""
-    return ["● ready\n❯ ", f"❯ {text}\n\n● working\n❯ "]
+    """Before / text typed / after Enter, for a prompt that SUBMITTED: the text
+    ends as a transcript line and the input box (the last ❯ line) is empty."""
+    return [BOX, _typed(text), f"❯ {text}\n\n● working\n❯ " + FOOT]
 
 
 def _stuck(text: str) -> list[str]:
     """Frames for the measured 2026-08-28 failure: text sits in the box."""
-    return ["● ready\n❯ ", f"● ready\n❯ {text}"]
+    return [BOX, _typed(text), _typed(text)]
 
 
 @pytest.fixture(autouse=True)
@@ -595,7 +604,7 @@ class TestPromptSubmissionWitness:
     def test_text_visible_nowhere_is_FAILED_unverified(self):
         """An empty box is not proof of submission — fire 2's after-frame was
         captured before the TUI had rendered the keys at all."""
-        r = Runner(captures=["● ready\n❯ ", "● ready\n❯ "])
+        r = Runner(captures=[BOX, BOX, BOX])
         out = realize_seat_action(
             {"id": 2, "kind": "prompt", "args": {"text": "status?"}}, SEAT, r
         )
@@ -614,7 +623,7 @@ class TestPromptSubmissionWitness:
         demand the whole string on one line."""
         text = "first line of a long prompt that will surely wrap\nsecond line"
         after = "❯ first line of a long prompt that\n  will surely wrap\n❯ "
-        r = Runner(captures=["● ready\n❯ ", after])
+        r = Runner(captures=[BOX, _typed("first line"), after])
         out = realize_seat_action(
             {"id": 2, "kind": "prompt", "args": {"text": text}}, SEAT, r
         )

@@ -159,7 +159,7 @@ def test_destructive_run_refuses_without_yes_and_shows_the_plan(env, tmp_path):
 
     res = _run(env, "teardown", "workspace", str(ws), "--delete-worktrees")
     assert res.returncode != 0
-    assert "DELETE" in res.stdout, "the plan must be shown before the refusal"
+    assert "REMOVE" in res.stdout, "the plan must be shown before the refusal"
     assert "--yes" in res.stderr
     assert work.is_dir(), "a refusal must not delete anything"
     assert "demo-box" in conf.read_text(), "nor unenrol anything"

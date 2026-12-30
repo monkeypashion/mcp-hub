@@ -158,7 +158,7 @@ class Runner:
             return self.rc, "".join(
                 f"{int(a)} {tty}\n" for tty, a in self.clients)
         if "capture-pane" in cmd:
-            return 0, "● ready\n❯ \n"
+            return 0, "● ready\n❯ \n  ⏵⏵ accept edits on (shift+tab to cycle)\n"
         return 0, ""
 
     def sent(self):

@@ -28,6 +28,10 @@ def _hermetic_state_and_daemons(tmp_path, monkeypatch):
     here does not blind them.
     """
     monkeypatch.setenv("MCP_HUB_STATE_DIR", str(tmp_path / "mcp-hub-state"))
+    # The edge writes its list of held lanes on every pass, and squad starts a
+    # lane that is not on it. A test that ran a pass emptied the machine's own.
+    monkeypatch.setenv("MCP_HUB_HELD_FILE",
+                       str(tmp_path / "mcp-hub-held" / "held-lanes.json"))
     monkeypatch.setattr(
         "mcp_hub.cli._spawn_daemon_detached", lambda *_a, **_k: None,
         raising=False,

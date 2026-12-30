@@ -35,15 +35,15 @@ def _still_shared(shared) -> bool:
                for path, conn in shared)
 
 
-def test_first_opens_two_databases_beside_the_shared_ones(shared, tmp_path):
+def test_first_opens_five_databases_beside_the_shared_ones(shared, tmp_path):
     assert _still_shared(shared)
-    for name in ("one.db", "two.db"):
-        _opened.append(server._get_db(tmp_path / name))
+    for n in range(5):
+        _opened.append(server._get_db(tmp_path / f"{n}.db"))
     assert all(map(_is_open, _opened))
 
 
-def test_second_finds_both_closed_and_the_shared_ones_open(shared):
-    assert len(_opened) == 2, "run the whole file: the first test opens them"
+def test_second_finds_all_five_closed_and_the_shared_ones_open(shared):
+    assert len(_opened) == 5, "run the whole file: the first test opens them"
     # The connections themselves, not the hub's list of them.
-    assert [_is_open(c) for c in _opened] == [False, False]
+    assert [_is_open(c) for c in _opened] == [False] * 5
     assert _still_shared(shared)
