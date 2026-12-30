@@ -790,6 +790,8 @@ class SettingsApp(App):
         # the field, which is not the same claim as reporting it absent.
         if enum.get("exists") is False or obs.get("state") == "reclaimed":
             return "reclaimed · gone", pal["warning"]
+        if obs.get("state") == "reclaim-stuck":
+            return "RECLAIM STUCK", pal["error"]
         if enum.get("image_matches") is False:
             return "stale image", pal["warning"]
         if status == "diverged":
@@ -813,6 +815,9 @@ class SettingsApp(App):
         if enum.get("exists") is False or obs.get("state") == "reclaimed":
             return ("the edge enumerated this machine and did not find the "
                     "container — it was reclaimed")
+        if obs.get("state") == "reclaim-stuck":
+            return ("not destroyed, because something would be lost — "
+                    + str((pl.get("reclaim") or {}).get("reason") or "no reason given"))
         if enum.get("image_matches") is False:
             return ("running, but from an older image than the placement asks "
                     "for — containers are created once, so a rebuild never "
@@ -1938,6 +1943,11 @@ class SettingsApp(App):
                 "Desired state is inert until `mcp-hub edge apply` runs on "
                 f"{pl.get('machine', 'that machine')}; check its "
                 "mcp-hub-edge.timer before suspecting the hub.",
+                classes="note"))
+        elif obs == "reclaim-stuck":
+            out.append(Static(
+                "STUCK — not destroyed, because something would be lost: "
+                + escape(str((pl.get("reclaim") or {}).get("reason") or "")),
                 classes="note"))
         elif status == "diverged":
             out.append(Static(

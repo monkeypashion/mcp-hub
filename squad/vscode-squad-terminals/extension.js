@@ -2145,11 +2145,11 @@ function activate(context) {
             del: false,
           },
           {
-            label: "Close down and delete the transported clones",
+            label: "Close down and move the transported clones away",
             detail:
-              "Also removes the worktrees + Claude state of agents that were " +
-              "transported here. Originals, added folders, and any clone with " +
-              "unpushed work are kept and named.",
+              "Also moves the worktrees + Claude state of agents that were " +
+              "transported here to ~/.mcp-hub/removed. Originals, added folders, " +
+              "and any clone with unpushed work stay where they are, and are named.",
             del: true,
           },
         ],
@@ -2177,7 +2177,7 @@ function activate(context) {
       const go = await vscode.window.showWarningMessage(
         `Tear down ${path.basename(here.fsPath, ".code-workspace")}?`,
         { modal: true, detail: preview },
-        mode.del ? "Tear down and delete" : "Tear down"
+        mode.del ? "Tear down and move" : "Tear down"
       );
       if (!go) return;
 

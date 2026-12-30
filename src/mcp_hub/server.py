@@ -3587,6 +3587,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         owner_refusal = _owner_refusal(ctx, name, "update_bio")
         if owner_refusal:
             return owner_refusal
+        _grade, attr_err = _attribution(ctx, name)
+        if attr_err:
+            return attr_err
         conn = _get_db(db_path)
         row = conn.execute("SELECT 1 FROM agents WHERE name = ?", (name,)).fetchone()
         if not row:
@@ -6751,6 +6754,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
         owner_refusal = _owner_refusal(ctx, agent_name, "focus")
         if owner_refusal:
             return owner_refusal
+        _grade, attr_err = _attribution(ctx, agent_name)
+        if attr_err:
+            return attr_err
         conn = _get_db(db_path)
         if not conn.execute(
             "SELECT 1 FROM agents WHERE name = ?", (agent_name,)

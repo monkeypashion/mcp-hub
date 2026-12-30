@@ -38,6 +38,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 # create_server, precisely so the http surface stays optional for stdio runs.
 # The one-way edge means the loan deadline is enforced by the same function on
 # both surfaces — a second implementation here is a second chance to disagree.
+from mcp_hub import reclaim as reclaiming
 from mcp_hub.schema import add_column
 from mcp_hub.server import purge_expired_memberships
 from mcp_hub.spec_guard import validate_spec
@@ -1435,11 +1436,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
                     )
             # UPSERT, never queue: mashing the button re-states the ask.
             # Superseded intent is recorded as such rather than deleted, so
-            # the trail shows what was asked and overtaken.
+            # the trail shows what was asked and overtaken. Whether a lane may
+            # work and what is typed into it are two questions: a prompt does
+            # not answer a hold, so neither replaces the other.
             db().execute(
                 "UPDATE api_seat_actions SET status = 'superseded', "
-                "settled_at = ? WHERE seat = ? AND status = 'pending'",
-                (_now(), identity),
+                "settled_at = ? WHERE seat = ? AND status = 'pending' "
+                "AND (kind IN ('hold', 'release')) = ?",
+                (_now(), identity, kind in ("hold", "release")),
             )
             cur = db().execute(
                 "INSERT INTO api_seat_actions (seat, kind, args, "
@@ -1460,9 +1464,18 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
         if isinstance(got, JSONResponse):
             return got
         _expire_stale_actions(identity)
+        # The newest 50, and however far back they are: what still waits to be
+        # carried out, and the hold or release that decides now. Without that
+        # one, 50 later prompts would read as "nothing holds this seat".
         rows = db().execute(
-            "SELECT * FROM api_seat_actions WHERE seat = ? ORDER BY id DESC "
-            "LIMIT 50", (identity,),
+            "SELECT * FROM api_seat_actions WHERE id IN ("
+            "SELECT id FROM (SELECT id FROM api_seat_actions WHERE seat = :s "
+            "ORDER BY id DESC LIMIT 50) "
+            "UNION SELECT id FROM api_seat_actions WHERE seat = :s "
+            "AND status = 'pending' "
+            "UNION SELECT MAX(id) FROM api_seat_actions WHERE seat = :s "
+            "AND status = 'done' AND kind IN ('hold', 'release')"
+            ") ORDER BY id DESC", {"s": identity},
         ).fetchall()
         return JSONResponse({"actions": [_action_json(r) for r in rows]})
 
@@ -1490,6 +1503,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
                 "is a real outcome (a fail-closed edge declining to act), "
                 "not an error",
             )
+        if row["kind"] in ("hold", "release") and row["status"] != "pending":
+            # Carrying out a hold IS this report, so one that comes after the
+            # hold was replaced, lapsed or settled would hold (or free) a lane
+            # nobody asks that of any more. Nothing changes and the answer
+            # says what the action is; not an error, which would cost the
+            # edge the rest of its pass over this seat. A late report on typed
+            # keys is still taken: those were sent.
+            return JSONResponse(_action_json(row))
         observed = body.get("observed")
         db().execute(
             "UPDATE api_seat_actions SET status = ?, observed = ?, "
@@ -2609,7 +2630,19 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
         # until an edge executes and reports it. Never marked done here — the
         # hub asserting completion would be the exact self-assertion the
         # evidence contract forbids.
-        reclaim = {"harvest": "pending", "verify": "pending", "destroy": "pending"}
+        #
+        # ?force=true = destroy even when the memory was not saved or work is
+        # on no remote. Stored only when asked for: asking again without it
+        # takes it back.
+        done = json.loads(row["reclaim"] or "{}")
+        if (row["desired"] == row["observed_state"] == "reclaimed"
+                and done.get("destroy") == "done"):
+            # Already finished. A second request must not wipe what is known.
+            return JSONResponse({"id": pid, "reclaim": done}, status_code=202)
+        reclaim: dict[str, Any] = {
+            "harvest": "pending", "verify": "pending", "destroy": "pending"}
+        if request.query_params.get("force") == "true":
+            reclaim["forced"] = True
         db().execute(
             "UPDATE api_placements SET desired = 'reclaimed', reclaim = ?"
             " WHERE id = ?",
@@ -2662,11 +2695,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
         # Only the edge's own `reclaimed` verdict flips them, and that verdict
         # is built from ABSENCE it actually enumerated (edge.observed_report) —
         # never from `desired`, so this cannot mark itself done by wanting to.
-        if state == "reclaimed" and row["reclaim"]:
+        # Absence proves the destroy and nothing about the harvest, so that
+        # one is written as the edge reported it, or as not reported.
+        if row["reclaim"] and (state == "reclaimed" or "reclaim" in body):
             db().execute(
                 "UPDATE api_placements SET reclaim = ? WHERE id = ?",
-                (json.dumps({"harvest": "done", "verify": "done",
-                             "destroy": "done"}), pid),
+                (json.dumps(reclaiming.merged(
+                    json.loads(row["reclaim"]), body.get("reclaim"),
+                    finished=state == "reclaimed")), pid),
             )
         db().commit()
         row = db().execute(

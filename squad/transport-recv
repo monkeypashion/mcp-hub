@@ -25,26 +25,46 @@ CONF="${SQUAD_CONF:-$HOME/.config/squad/squad.conf}"
 command -v python3 >/dev/null || { echo "!! no python3 on this host"; exit 1; }
 
 # 1. identity suffix FIRST — every later step derives the same name from it.
-python3 - "$HOME/.mcp-hub/config.json" "$DEST" "$SUFFIX" "$PROJECT" <<'PY'
-import json, pathlib, sys
-cfg, dest, suffix, project = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-cfg.parent.mkdir(parents=True, exist_ok=True)
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-except Exception:
-    data = {}
+#    config.json also holds every OTHER lane's opt-in and name ending, so one
+#    that cannot be read stops this here (squad's hub_config_edit: same rule).
+hub_config() {  # wire | unwire
+  python3 - "$HOME/.mcp-hub/config.json" "$1" "$DEST" "$SUFFIX" "$PROJECT" <<'PY'
+import fcntl, json, os, pathlib, shutil, sys, tempfile
+link, (verb, dest, suffix, project) = pathlib.Path(sys.argv[1]), sys.argv[2:6]
+link.parent.mkdir(parents=True, exist_ok=True)
+lock = open(f"{link}.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+cfg = pathlib.Path(os.path.realpath(link))
+data = {}
+if cfg.exists():
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as err:
+        sys.exit(f"!! {link} cannot be read ({err}) - left as it is. Mend it by hand, then run this again.")
 ws = data.get("workspaces")
-data["workspaces"] = ws if isinstance(ws, dict) else {}
-data["workspaces"][dest] = suffix
-projects = data.get("projects")
-projects = projects if isinstance(projects, list) else []
-if project not in projects:
-    projects.append(project)
-data["projects"] = projects
-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-print(f"  identity suffix: {suffix}   (project opted in)")
+ws = data["workspaces"] = ws if isinstance(ws, dict) else {}
+if verb == "wire":
+    ws[dest] = suffix
+    projects = data.get("projects")
+    projects = data["projects"] = projects if isinstance(projects, list) else []
+    if project not in projects:
+        projects.append(project)
+    said = f"  identity suffix: {suffix}   (project opted in)"
+else:
+    ws.pop(dest, None)
+    said = "   (rolled back this destination's identity suffix)"
+fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(data, indent=2) + "\n")
+if cfg.exists():
+    shutil.copymode(cfg, tmp)
+os.replace(tmp, cfg)
+print(said)
 PY
+}
+hub_config wire
 
 # 2. derived name — ASK the cli, never re-derive. squad deriving from basename
 #    while cli.py derives from the git remote is what makes a clone's
@@ -124,20 +144,7 @@ if [ -n "$EXISTING" ] && [ "$EXISTING" != "$DEST" ]; then
   # Roll back the only thing we wrote (step 1), so a refusal really does leave
   # nothing behind. The cloned repo is the SOURCE's doing and is left in place
   # deliberately — reporting it beats deleting a directory we did not create.
-  python3 - "$HOME/.mcp-hub/config.json" "$DEST" <<'PYROLL' || true
-import json, pathlib, sys
-cfg, dest = pathlib.Path(sys.argv[1]), sys.argv[2]
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    ws = data.get("workspaces")
-    if isinstance(ws, dict) and dest in ws:
-        ws.pop(dest)
-        data["workspaces"] = ws
-        cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        print("   (rolled back this destination's identity suffix)")
-except Exception:
-    pass
-PYROLL
+  hub_config unwire || true
   echo "   left in place: the clone at $DEST — remove it if you don't want it."
   exit 5
 fi

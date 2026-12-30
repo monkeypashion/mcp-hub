@@ -191,7 +191,7 @@ record, not an action.*
 | GET | `/placements` | Fleet-wide desired-vs-observed table — the truthful machine list the cockpit lacks |
 | GET | `/placements/{id}` | One placement: desired, observed (timestamped enumeration), status, history of transitions |
 | PATCH | `/placements/{id}` | Change desired state (`running` → `stopped`) |
-| DELETE | `/placements/{id}` | **Reclaim request** = harvest + verify + destroy, in that order: memory delta exported to staging, substrate enumerated empty (with positive control), then destroyed; failure → `orphaned` + loud |
+| DELETE | `/placements/{id}` | **Reclaim request** = harvest + verify + destroy, in that order: memory delta exported to staging, substrate enumerated empty (with positive control), then destroyed; failure → `orphaned` + loud The edge stops before the destroy when something would be lost: state `reclaim-stuck`, the reason in `reclaim.reason`. `?force=true` destroys regardless and is recorded as `reclaim.forced`. |
 | DELETE | `/placements/{id}?purge=true` | **Unplace**: drop the row, ask the edge for nothing, leave the substrate exactly as it is |
 | POST | `/placements/{id}/observed` | Edge reports enumerated reality (v1 stub: stored and surfaced, drives `status`) |
 | GET | `/machines/{name}/watch` | **The doorbell** — SSE, wake-only: *"something changed for you, pull now"* |

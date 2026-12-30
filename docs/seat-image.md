@@ -332,7 +332,9 @@ Design record: `memory/project_interactive_factory_build_2026_08_07.md`.
   says so.
 - The workdir (`/home/seat/work`) is container-local unless the spec mounts
   it. A `SEAT_REPO` seat treats the clone as disposable — what's pushed is
-  what's real (the transport gate's rule, applied to containers).
+  what's real (the transport gate's rule, applied to containers). A reclaim
+  stops when a repo in it holds work that is on no remote; loose files outside
+  a repo go with the container.
 
 ### 🔴 Mounts that are REFUSED (W2.5)
 

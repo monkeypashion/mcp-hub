@@ -588,6 +588,11 @@ squad teardown workspace ~/Projects/xport2.code-workspace --remove-workspace --y
 mcp-hub workspaces remove xport2 --dry-run          # then --yes
 ```
 
+With `--delete-worktrees`, teardown MOVES each transported clone, and Claude's
+folder for it, to `~/.mcp-hub/removed/<date>-<agent>/` (`WHERE-IT-WAS.txt` in
+there names both old paths). Nothing empties that folder by itself. A clone with
+unpushed commits on any branch, or a stash, stays where it is and is named.
+
 The first removes the **file**; the second removes the **hub's definition**.
 Do only the first and the definition survives as a ghost (`✗ disk`,
 "registered, no file"); do only the second and the file becomes feral
@@ -631,6 +636,7 @@ mcp-hub seats add --repo org/x --folder /srv/x --machine dev-vm-1
 mcp-hub placements set --seat x-dev-vm-1 --machine dev-vm-1   # -> running
 mcp-hub placements set <id> stopped
 mcp-hub placements reclaim <id> --yes        # harvest memory, verify, DESTROY
+mcp-hub placements reclaim <id> --yes --force  # …even if something would be lost
 mcp-hub placements list
 ```
 
@@ -644,6 +650,26 @@ own gap: **`edge apply` is a one-shot and nothing schedules it by default.**
 `reclaim` is its own verb rather than a value of `desired`, because it harvests
 then DESTROYS — a destroy you can reach by typing a word into a state field is
 a destroy that happens by accident.
+
+**A reclaim stops before the destroy when something would be lost.** The seat
+stays, reads `reclaim-stuck`, and `placements list` gives the reason. Fix it and
+the next edge pass goes on by itself. It stops when:
+
+- the memory could not be saved to the hub;
+- a git repo in the container's work folder has changed files, a stash, or
+  commits on no remote (a stopped container is looked into as well);
+- that could not be checked. No answer is never read as "nothing there".
+
+Not checked: loose files outside a git repo, files a repo ignores, and folders
+mounted from the machine, which survive the destroy.
+
+`--force` destroys it anyway, and what was lost stays on the placement's record.
+Reclaiming again without `--force` takes it back, until the destroy has run.
+
+What the record says of the memory: `done`, `nothing to save`, `failed`,
+`failed, forced`, `not run` (stopped at the work check first), `kept in its
+volume` (the container had stopped; the volume is still on that machine), or
+`not reported` (an edge older than this rule, which destroys regardless).
 
 ### Moving a seat between machines
 
@@ -673,6 +699,8 @@ move mark itself done by wanting to.
 - **A timeout exits `2`** — distinct from `1` (refused) and `0` (moved) —
   because it is *resumable*, not broken: A is reclaimed, B untouched, and the
   message spells out the two-phase path.
+- **A source that stops before the destroy exits `2` at once**, with the reason.
+  Nothing was created on B.
 - **A docker seat with no `memory_volume` is refused** without `--no-harvest`:
   reclaim would have nothing to harvest, so the move destroys everything the
   agent learned, silently.
@@ -681,10 +709,9 @@ move mark itself done by wanting to.
   naming it as a leftover would invite deleting the thing the move depends on.
   Only the source **roster row** is genuinely left behind.
 
-⚠️ The edge runs harvest → verify → destroy **unconditionally**, so a harvest
-that failed did not stop the destroy. The move names that in its output when it
-happens; gating it changes reclaim semantics for every caller and is a separate
-deferred decision.
+⚠️ An edge older than the stop described above runs harvest → verify → destroy
+**unconditionally**. The move names a failed harvest in its output when the
+destroy went ahead all the same.
 
 **In the board**, a seat that has a placement offers `Start on <machine>` /
 `Stop on <machine>` in the palette — a HUB write, so it drives a box you are

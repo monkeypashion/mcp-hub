@@ -240,10 +240,12 @@ class OperatorApi:
             "PATCH", f"/api/v1/placements/{pid}", json={"desired": desired}
         ).json()
 
-    def reclaim_placement(self, pid: str) -> dict[str, Any]:
+    def reclaim_placement(self, pid: str, force: bool = False) -> dict[str, Any]:
         """Ask for harvest-then-destroy. 202, not 200: the hub has recorded
-        the intent, and the machine's edge does the work on its next pass."""
-        return self._request("DELETE", f"/api/v1/placements/{pid}").json()
+        the intent, and the machine's edge does the work on its next pass.
+        `force` destroys even when something would be lost."""
+        ask = "?force=true" if force else ""
+        return self._request("DELETE", f"/api/v1/placements/{pid}{ask}").json()
 
     def unplace_placement(self, pid: str) -> dict[str, Any]:
         """Forget the row; ask the edge for nothing. The substrate is left
