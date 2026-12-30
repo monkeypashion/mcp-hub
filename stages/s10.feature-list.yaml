@@ -1,0 +1,264 @@
+# s10 = record revision 24 of the `v2-fleet` feature set.
+#
+# DERIVED, not hand-written: read from Vortex's own feature list (GET /api/projects/v2-fleet/feature-list)
+# and compared field by field with the parent record (record revision 23)
+# (f6b0fdad-73fa-497d-b65d-8758f9251823, sha f880671053fab8a0eaa23f03476b73371a5385c99b2746bc78110bfad0e50576), by staged/stage_record.py: no entry script, the
+# project's agreed features as they are in Vortex. Every other feature is carried and re-earned. Sent as
+# order_as_sent (JSON).
+
+feature_set_key: v2-fleet
+parent: revision 23
+changed:
+- id: j6-a-keyed-lanes-inbox-is-read-only-by-that-lane
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_v2fleet_s8_inbox_read_only_by_its_lane.py);
+    F62 restated in Vortex and agreed at version 9 (no entry script; its reasons are in F62's history).
+    Its fields are unchanged.
+- id: j6-a-lanes-key-survives-a-lost-answer
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/g1_real_hub.py);
+    F71 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F71's history).
+    Its fields are unchanged.
+- id: j6-a-refused-inbox-read-is-said-once
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/g1_real_hub.py);
+    F70 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F70's history).
+    Its fields are unchanged.
+- id: j6-the-meters-cpu-bound-counts-its-own-work
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/test_v2fleet_r12_meter_cpu_bound.py);
+    F48 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F48's history).
+    Its fields are unchanged.
+added:
+- id: j6-mail-is-read-when-the-lane-confirms-it
+  name: Mail is marked read when the lane confirms it, not when the hub sends it
+  description: 'Mail is marked read when the lane confirms it. get_messages and get_broadcasts_for_agent
+    offer mail; the Stop hook calls the new tool confirm_received last, naming what arrived; if that call
+    is lost, the next stop reports what the lane''s session file shows. Any other client confirms after
+    showing the mail. CHANGES ONE CLAUSE of the inbox feature''s text, ''an unkeyed name keeps today''s
+    behaviour'': an unkeyed lane''s mail too now stays unread until confirmed; who may read it is as before.
+    TWO CALLERS still read at once: a Stop hook older than this change, and a call inside the hub''s own
+    process. KNOWN LIMIT: a client that never confirms sees the same mail again, under a line that says
+    so. MADE AFTER THE FACT: this has been live on the hub since 23 Dec 2026, 10:00Z, before this record.
+    ROUTE TO LIVE: already there on the hub; the hook and command half (cli.py, receipts.py), where a
+    feature has one, reaches each machine when its hooks-clone is updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/server.py
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/receipts.py
+  - src/mcp_hub/seat.py
+  - docs/fleet-operations.md
+  - tests/g1_real_hub.py
+  - tests/test_v2fleet_h2_unread_until_confirmed.py
+  - tests/test_v2fleet_j1_mail_guards.py
+  dependencies:
+  - j6-a-keyed-lanes-inbox-is-read-only-by-that-lane
+  - j6-a-refused-inbox-read-is-said-once
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_unread_until_confirmed.py
+      tests/test_v2fleet_j1_mail_guards.py && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src
+      -q tests/test_delivery_receipts.py tests/test_receipts_track_the_render.py tests/test_stop_hook_noop_drain.py
+      tests/test_drain_record.py tests/test_v2fleet_r11_inbox_once.py
+    success_criteria: An answer sent over the network only offers mail. It is marked read once that lane
+      confirms it, or once the lane's own session file shows it was displayed. Mail can be shown twice
+      and is never lost. Mail a client never confirms stays readable, does not hide new mail, and wakes
+      the lane at most once more. No lane can confirm another's mail, or mail it was never offered.
+- id: j6-a-live-lanes-first-key-claim-comes-from-its-machine
+  name: A working lane's first key can only be claimed from a machine it runs on
+  description: 'A working lane''s first key is claimed only from a machine that lane runs on. The hub
+    compares the claim''s address with the addresses of the lane''s open sessions and refuses only when
+    both are real machine addresses and differ. An unchecked or refused claim is also counted. KNOWN LIMITS:
+    two lanes on one machine share an address, so a stranger on that machine is not refused; a lane with
+    no open session has no address to compare, so its name goes to whoever claims first. The operator
+    undoes a takeover with the key reset. MADE AFTER THE FACT: this has been live on the hub since 23
+    Dec 2026, 10:00Z, before this record. ROUTE TO LIVE: already there on the hub; the hook and command
+    half (cli.py, receipts.py), where a feature has one, reaches each machine when its hooks-clone is
+    updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/server.py
+  - src/mcp_hub/session_registry.py
+  - docs/fleet-operations.md
+  - tests/test_v2fleet_h2_first_claim_address.py
+  - tests/test_v2fleet_j1_seat_guards.py
+  dependencies:
+  - j6-a-lanes-key-survives-a-lost-answer
+  - j6-an-offline-lanes-name-needs-its-key
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_first_claim_address.py
+      tests/test_v2fleet_j1_seat_guards.py && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src
+      -q tests/test_agent_key_client.py tests/test_mh_h1_agent_keys.py
+    success_criteria: While a lane has an open session, a first claim of its key from another machine
+      is refused and changes nothing. If either address is missing or names no machine, the claim goes
+      through and is recorded as unchecked, so a wrong network setting shuts no lane out. Every claim
+      leaves its name and address. A name with no open session is claimed as before, and the operator
+      may claim from anywhere.
+- id: j6-a-projects-memory-is-its-own-lanes
+  name: A project's stored memory is read and written only by its own lanes
+  description: 'A project''s stored memory belongs to its lanes. memory_put, memory_list and memory_get
+    now need a proven keyed lane of the project, by its bound session or its key, or the verified operator,
+    once the project has a keyed lane. memory-import fetches every file before it writes any. KNOWN LIMIT:
+    the hub believes the project a lane registers under, so a stranger with a key for its own name can
+    register it under your project and pass; it does so on the record, under that name. MADE AFTER THE
+    FACT: this has been live on the hub since 23 Dec 2026, 10:00Z, before this record. ROUTE TO LIVE:
+    already there on the hub; the hook and command half (cli.py, receipts.py), where a feature has one,
+    reaches each machine when its hooks-clone is updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/server.py
+  - src/mcp_hub/cli.py
+  - docs/fleet-operations.md
+  - tests/test_v2fleet_h2_memory_is_the_projects_own.py
+  dependencies:
+  - j6-every-connection-carries-the-lanes-key
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_memory_is_the_projects_own.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_memory_transfer.py
+    success_criteria: 'Once any lane of a project holds a key, storing, listing and reading that project''s
+      memory needs a proven keyed lane of the project or the verified operator. A refusal is never written
+      as a memory file: an import that is refused, even halfway, writes nothing. A project with no keyed
+      lane works as before.'
+- id: j6-history-reads-are-short
+  name: Reading message history is quick, and an empty read holds up nobody
+  description: 'Reading history is quick. The hub now has an index on who sent a message, and reads history
+    as two short reads joined, instead of one walk over the table. An inbox read that finds nothing closes
+    its transaction. NOT IN: removing old messages. MADE AFTER THE FACT: this has been live on the hub
+    since 23 Dec 2026, 10:00Z, before this record. ROUTE TO LIVE: already there on the hub; the hook and
+    command half (cli.py, receipts.py), where a feature has one, reaches each machine when its hooks-clone
+    is updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/server.py
+  - tests/test_v2fleet_h2_short_reads.py
+  dependencies:
+  - j6-another-lane-sees-only-its-own-messages-with-a-lane
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_short_reads.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_s8_history_is_pairwise.py
+    success_criteria: A history read finds its messages by index and never walks or sorts the whole table,
+      with the same lines, order and limit as before. An inbox read that finds nothing leaves the store
+      free for another writer.
+- id: j6-a-quiet-lane-outlives-the-idle-limit
+  name: A quiet lane keeps its hub connection on the updated libraries
+  description: 'The hub''s libraries are updated (mcp 1.30.0, certifi 2026.10.18, authlib 1.9.1, opentelemetry-api
+    1.45.2, PyJWT 2.15.1), and a test holds that a quiet listening lane is not cut off by the new idle
+    limit. In server.py only a comment changes. A session nobody listens on is closed; its next call gets
+    the same answer as after a restart. BUILD NOTE: the build must install requirements.lock. MADE AFTER
+    THE FACT: this has been live on the hub since 23 Dec 2026, 10:00Z, before this record. ROUTE TO LIVE:
+    already there on the hub; the hook and command half (cli.py, receipts.py), where a feature has one,
+    reaches each machine when its hooks-clone is updated. This record deploys nothing.'
+  files:
+  - requirements.lock
+  - src/mcp_hub/server.py
+  - tests/test_quiet_listener_outlives_idle_limit.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_quiet_listener_outlives_idle_limit.py
+    success_criteria: The hub runs on the updated libraries, keeps their idle limit, and a lane that is
+      only listening keeps its connection past that limit.
+- id: j6-a-failed-read-is-not-mail
+  name: A failed hub read is told as an error, never as mail
+  description: 'A failed hub read is an error, not mail. The Stop hook''s reads now raise when the tool
+    answered with an error, so its retries run, and a read that failed for good lets the lane stop. NOT
+    IN: mending the hub''s fault. MADE AFTER THE FACT: this has been live on the hub since 23 Dec 2026,
+    10:00Z, before this record. ROUTE TO LIVE: already there on the hub; the hook and command half (cli.py,
+    receipts.py), where a feature has one, reaches each machine when its hooks-clone is updated. This
+    record deploys nothing.'
+  files:
+  - src/mcp_hub/cli.py
+  - tests/test_v2fleet_k1_a_failed_read_is_not_mail.py
+  - tests/test_v2fleet_g1_faults_the_first_tests_missed.py
+  dependencies:
+  - j6-a-refused-inbox-read-is-said-once
+  - j6-a-lanes-key-survives-a-lost-answer
+  - j6-mail-is-read-when-the-lane-confirms-it
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_k1_a_failed_read_is_not_mail.py
+      tests/test_v2fleet_g1_faults_the_first_tests_missed.py && env MCP_HUB_STATE_DIR=$(mktemp -d) python
+      -m pytest -o pythonpath=src -q tests/test_stop_hook_content.py tests/test_stop_hook_keeps_drained_text.py
+    success_criteria: When a hub read fails, the stop hook tries again. If it still fails, the lane stops,
+      the failure is written to the hook's error output and the read's record, and nothing is shown as
+      mail. The mail is shown once the hub is mended. A failed list of agents reads as unknown, not offline.
+- id: j6-no-start-on-a-store-it-could-not-upgrade
+  name: The hub does not start on a store it could not upgrade
+  description: 'The hub does not start on a store it could not upgrade. One rule in schema.py now adds
+    every column: only ''duplicate column name'' means done, anything else stops the start. It replaces
+    the task store''s own copy of that rule. The broadcast marker and its fill are one transaction. The
+    columns added are the same as before, by table, name and type. ROLLBACK: vps reports (23 Dec, hub
+    message 59475) that the earlier hub started on an upgraded copy of the live store and no rows changed;
+    one rehearsal, not a test in the suite and not re-measured by features-json. MADE AFTER THE FACT:
+    this has been live on the hub since 23 Dec 2026, 10:00Z, before this record. ROUTE TO LIVE: already
+    there on the hub; the hook and command half (cli.py, receipts.py), where a feature has one, reaches
+    each machine when its hooks-clone is updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/schema.py
+  - src/mcp_hub/server.py
+  - src/mcp_hub/api_v1.py
+  - src/mcp_hub/lineage.py
+  - src/mcp_hub/tasks.py
+  - tests/test_v2fleet_k2_no_start_on_a_store_it_cannot_upgrade.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_k2_no_start_on_a_store_it_cannot_upgrade.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_tasks.py
+      tests/test_lineage_wiring.py tests/test_health_identity.py
+    success_criteria: If any upgrade step fails for a reason other than the column being there already,
+      the hub does not start and its error names that step. A start cut off while it fills the new broadcast
+      marker leaves nothing half done. The health check reads the store first, and answers 503 with the
+      reason when it cannot.
+- id: j6-mail-seen-live-costs-no-turn
+  name: Mail a lane has already seen live does not cost it a turn
+  description: 'Mail seen live costs no turn. The Stop hook now knows the hub''s closing line in all three
+    forms a hub sends: marked read at once, waiting to be confirmed, and the broadcast one. MADE AFTER
+    THE FACT: this has been live on the hub since 23 Dec 2026, 10:00Z, before this record. ROUTE TO LIVE:
+    already there on the hub; the hook and command half (cli.py, receipts.py), where a feature has one,
+    reaches each machine when its hooks-clone is updated. This record deploys nothing.'
+  files:
+  - src/mcp_hub/cli.py
+  - tests/test_v2fleet_k3_mail_shown_live_costs_no_turn.py
+  dependencies:
+  - j6-mail-is-read-when-the-lane-confirms-it
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_k3_mail_shown_live_costs_no_turn.py
+      && env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_stop_hook_noop_drain.py
+      tests/test_stop_hook_compact.py
+    success_criteria: A lane whose waiting mail, direct or broadcast, was all shown live already is allowed
+      to stop, and that mail is marked read. If anything new is among it, or the hub's closing line is
+      one the hook does not know, the stop is still blocked and the mail shown.
+- id: j6-the-suite-closes-the-databases-it-opens
+  name: The hub's own test run closes every database its tests open
+  description: 'The hub''s test suite closes the databases its tests open. Test files only: nothing the
+    hub runs changes. The build must run each of the two files whole, because its cases are one story
+    in order. MADE AFTER THE FACT: these test files have been on master since 23 Dec 2026, 10:00Z, before
+    this record. ROUTE TO LIVE: none needed, nothing the hub runs changes. This record deploys nothing.'
+  files:
+  - tests/conftest.py
+  - contract/hooks-pin-presence.json
+  - tests/test_suite_closes_its_databases.py
+  - tests/test_v2fleet_j2_suite_closes_only_its_own.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_suite_closes_its_databases.py
+      tests/test_v2fleet_j2_suite_closes_only_its_own.py
+    success_criteria: 'When a test ends, the suite closes every database that test opened and no other:
+      one opened for a whole test file stays open until the file is done.'

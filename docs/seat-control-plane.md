@@ -65,8 +65,15 @@ pane_after (text)`.
   goes `expired` and never fires: an interrupt written during a stall must
   not land minutes later in the middle of healthy work. Stale intent is a
   new hazard class this design refuses up front.
-- **One pending action per seat** (upsert semantics): mashing the button
-  re-states, never queues five interrupts.
+- **One pending action per seat, and one pending hold or release** (upsert
+  semantics): mashing the button re-states, never queues five interrupts. A
+  prompt or an interrupt never replaces a waiting hold, nor a hold a prompt:
+  whether a lane may work and what is typed into it are two questions.
+- **A late report cannot bring a hold back.** Once a hold or release was
+  replaced, lapsed or settled, a report on it changes nothing and is answered
+  with what the action is. A late report on typed keys is still recorded.
+- **The list is the 50 newest actions**, plus anything still pending and the
+  hold or release that decides now, however far back those are.
 
 ### Pane in use, and the injections ledger
 

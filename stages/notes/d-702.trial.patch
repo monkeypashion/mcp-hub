@@ -1,0 +1,2467 @@
+diff --git a/docs/fleet-operations.md b/docs/fleet-operations.md
+index c9bffdc41d32d91be437d7ddf325923117292be3..b546b91ced7f4df445152e2c5f99e2cd6677a4ab 100644
+--- a/docs/fleet-operations.md
++++ b/docs/fleet-operations.md
+@@ -588,6 +588,11 @@ squad teardown workspace ~/Projects/xport2.code-workspace --remove-workspace --y
+ mcp-hub workspaces remove xport2 --dry-run          # then --yes
+ ```
+ 
++With `--delete-worktrees`, teardown MOVES each transported clone, and Claude's
++folder for it, to `~/.mcp-hub/removed/<date>-<agent>/` (`WHERE-IT-WAS.txt` in
++there names both old paths). Nothing empties that folder by itself. A clone with
++unpushed commits on any branch, or a stash, stays where it is and is named.
++
+ The first removes the **file**; the second removes the **hub's definition**.
+ Do only the first and the definition survives as a ghost (`✗ disk`,
+ "registered, no file"); do only the second and the file becomes feral
+@@ -631,6 +636,7 @@ mcp-hub seats add --repo org/x --folder /srv/x --machine dev-vm-1
+ mcp-hub placements set --seat x-dev-vm-1 --machine dev-vm-1   # -> running
+ mcp-hub placements set <id> stopped
+ mcp-hub placements reclaim <id> --yes        # harvest memory, verify, DESTROY
++mcp-hub placements reclaim <id> --yes --force  # …even if something would be lost
+ mcp-hub placements list
+ ```
+ 
+@@ -645,6 +651,26 @@ own gap: **`edge apply` is a one-shot and nothing schedules it by default.**
+ then DESTROYS — a destroy you can reach by typing a word into a state field is
+ a destroy that happens by accident.
+ 
++**A reclaim stops before the destroy when something would be lost.** The seat
++stays, reads `reclaim-stuck`, and `placements list` gives the reason. Fix it and
++the next edge pass goes on by itself. It stops when:
++
++- the memory could not be saved to the hub;
++- a git repo in the container's work folder has changed files, a stash, or
++  commits on no remote (a stopped container is looked into as well);
++- that could not be checked. No answer is never read as "nothing there".
++
++Not checked: loose files outside a git repo, files a repo ignores, and folders
++mounted from the machine, which survive the destroy.
++
++`--force` destroys it anyway, and what was lost stays on the placement's record.
++Reclaiming again without `--force` takes it back, until the destroy has run.
++
++What the record says of the memory: `done`, `nothing to save`, `failed`,
++`failed, forced`, `not run` (stopped at the work check first), `kept in its
++volume` (the container had stopped; the volume is still on that machine), or
++`not reported` (an edge older than this rule, which destroys regardless).
++
+ ### Moving a seat between machines
+ 
+ ```bash
+@@ -673,6 +699,8 @@ move mark itself done by wanting to.
+ - **A timeout exits `2`** — distinct from `1` (refused) and `0` (moved) —
+   because it is *resumable*, not broken: A is reclaimed, B untouched, and the
+   message spells out the two-phase path.
++- **A source that stops before the destroy exits `2` at once**, with the reason.
++  Nothing was created on B.
+ - **A docker seat with no `memory_volume` is refused** without `--no-harvest`:
+   reclaim would have nothing to harvest, so the move destroys everything the
+   agent learned, silently.
+@@ -681,10 +709,9 @@ move mark itself done by wanting to.
+   naming it as a leftover would invite deleting the thing the move depends on.
+   Only the source **roster row** is genuinely left behind.
+ 
+-⚠️ The edge runs harvest → verify → destroy **unconditionally**, so a harvest
+-that failed did not stop the destroy. The move names that in its output when it
+-happens; gating it changes reclaim semantics for every caller and is a separate
+-deferred decision.
++⚠️ An edge older than the stop described above runs harvest → verify → destroy
++**unconditionally**. The move names a failed harvest in its output when the
++destroy went ahead all the same.
+ 
+ **In the board**, a seat that has a placement offers `Start on <machine>` /
+ `Stop on <machine>` in the palette — a HUB write, so it drives a box you are
+diff --git a/docs/hub-api-v1.md b/docs/hub-api-v1.md
+index 6825cd12522d5252d4e0d401310f3493e8c68e31..e9afd746d82dfa551f31ba04af56ba7c04cfbb13 100644
+--- a/docs/hub-api-v1.md
++++ b/docs/hub-api-v1.md
+@@ -191,7 +191,7 @@ record, not an action.*
+ | GET | `/placements` | Fleet-wide desired-vs-observed table — the truthful machine list the cockpit lacks |
+ | GET | `/placements/{id}` | One placement: desired, observed (timestamped enumeration), status, history of transitions |
+ | PATCH | `/placements/{id}` | Change desired state (`running` → `stopped`) |
+-| DELETE | `/placements/{id}` | **Reclaim request** = harvest + verify + destroy, in that order: memory delta exported to staging, substrate enumerated empty (with positive control), then destroyed; failure → `orphaned` + loud |
++| DELETE | `/placements/{id}` | **Reclaim request** = harvest + verify + destroy, in that order: memory delta exported to staging, substrate enumerated empty (with positive control), then destroyed; failure → `orphaned` + loud The edge stops before the destroy when something would be lost: state `reclaim-stuck`, the reason in `reclaim.reason`. `?force=true` destroys regardless and is recorded as `reclaim.forced`. |
+ | DELETE | `/placements/{id}?purge=true` | **Unplace**: drop the row, ask the edge for nothing, leave the substrate exactly as it is |
+ | POST | `/placements/{id}/observed` | Edge reports enumerated reality (v1 stub: stored and surfaced, drives `status`) |
+ | GET | `/machines/{name}/watch` | **The doorbell** — SSE, wake-only: *"something changed for you, pull now"* |
+diff --git a/docs/seat-control-plane.md b/docs/seat-control-plane.md
+index aac43c20e09790226f060e3c10a9351aa1bb3560..bff83f932332fd76fa5d778facfd4945facdcf04 100644
+--- a/docs/seat-control-plane.md
++++ b/docs/seat-control-plane.md
+@@ -65,8 +65,15 @@ pane_after (text)`.
+   goes `expired` and never fires: an interrupt written during a stall must
+   not land minutes later in the middle of healthy work. Stale intent is a
+   new hazard class this design refuses up front.
+-- **One pending action per seat** (upsert semantics): mashing the button
+-  re-states, never queues five interrupts.
++- **One pending action per seat, and one pending hold or release** (upsert
++  semantics): mashing the button re-states, never queues five interrupts. A
++  prompt or an interrupt never replaces a waiting hold, nor a hold a prompt:
++  whether a lane may work and what is typed into it are two questions.
++- **A late report cannot bring a hold back.** Once a hold or release was
++  replaced, lapsed or settled, a report on it changes nothing and is answered
++  with what the action is. A late report on typed keys is still recorded.
++- **The list is the 50 newest actions**, plus anything still pending and the
++  hold or release that decides now, however far back those are.
+ 
+ ### Pane in use, and the injections ledger
+ 
+diff --git a/docs/seat-image.md b/docs/seat-image.md
+index a6e322f2b86ac544c164993709f281319121401e..5c29553830465f405b9179048788beee9c6a26d2 100644
+--- a/docs/seat-image.md
++++ b/docs/seat-image.md
+@@ -332,7 +332,9 @@ Design record: `memory/project_interactive_factory_build_2026_08_07.md`.
+   says so.
+ - The workdir (`/home/seat/work`) is container-local unless the spec mounts
+   it. A `SEAT_REPO` seat treats the clone as disposable — what's pushed is
+-  what's real (the transport gate's rule, applied to containers).
++  what's real (the transport gate's rule, applied to containers). A reclaim
++  stops when a repo in it holds work that is on no remote; loose files outside
++  a repo go with the container.
+ 
+ ### 🔴 Mounts that are REFUSED (W2.5)
+ 
+diff --git a/squad/README.md b/squad/README.md
+index bc60aaccf980f13b3aa6e5e7de64a8f142654497..626e43b4c1f38c6850bf1721d2523e6432d3b366 100644
+--- a/squad/README.md
++++ b/squad/README.md
+@@ -25,7 +25,7 @@ squad cmd [agent] "carry on"
+ squad restart [agent]
+ squad rm [agent]            # inverse of add: kills session, unenrolls, opts the repo out, retires its daemon
+ squad heal                  # nudge UP-but-offline agents to re-register (post hub-redeploy recovery)
+-squad down                  # stop the whole squad (kills the tmux server + keep-alive daemons)
++squad down                  # stop every lane and keep it stopped (tmux server, keep-alive daemons, placements); `squad up` undoes it
+ ```
+ 
+ **`[agent]` defaults to your current directory.** Any verb that targets one agent
+diff --git a/squad/squad b/squad/squad
+index 6d213f4d63075d0f3000fcafbf63d684adfbcec0..83a378cf257da3b03f3013482a569c9e323820af 100755
+--- a/squad/squad
++++ b/squad/squad
+@@ -165,21 +165,31 @@ has_remote() {
+ #
+ #   { "remote_exclude": ["grandpa-dev-vm-1"] }
+ #
+-# Empty/absent means exclude nobody. The list is the OPERATOR'S to write: this
+-# function only honours it.
++# No file, or no list in it, means exclude nobody. A file that is there but
++# can't be read, or a list that isn't a list of names, keeps EVERY lane off and
++# says so: one stray comma used to read as "exclude nobody", unsaid, and the
++# next restart opened a lane the operator had closed. The list is the
++# OPERATOR'S to write: this function only honours it.
++#
++# Returns 0 = keep this lane off. "Not listed" has a status of its own (10), so
++# a python that is missing or crashes can never be taken for it.
+ remote_excluded() {
+-  local cfg="$HOME/.mcp-hub/config.json"
+-  [ -f "$cfg" ] || return 1
+-  python3 - "$cfg" "$1" <<'PYEOF'
++  local cfg="$HOME/.mcp-hub/config.json" rc=0
++  [ -e "$cfg" ] || [ -L "$cfg" ] || return 1
++  python3 - "$cfg" "$1" 2>/dev/null <<'PYEOF' || rc=$?
+ import json, pathlib, sys
+-cfg, agent = pathlib.Path(sys.argv[1]), sys.argv[2]
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    excluded = data.get("remote_exclude") or []
+-except Exception:
+-    sys.exit(1)
+-sys.exit(0 if agent in excluded else 1)
++data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
++names = data.get("remote_exclude", [])
++if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
++    sys.exit(2)
++sys.exit(0 if sys.argv[2] in names else 10)
+ PYEOF
++  case "$rc" in
++    0)  return 0 ;;
++    10) return 1 ;;
++  esac
++  echo "!! $1: remote access NOT added — can't read a list of names from remote_exclude in $cfg. No lane gets it until that is fixed; then restart this one." >&2
++  return 0
+ }
+ 
+ # What heal should DO about one unhealthy agent. PURE — no tmux, no pane, no
+@@ -382,8 +392,8 @@ classify_text() {
+   # prompt: a dialog footer as the literal last line is a dialog, wherever the
+   # chrome is. Quoted text is followed by the agent's own UI, never ends there.
+   lastline="$(printf '%s\n' "$t" | tail -1)"
+-  if   printf '%s\n' "$below" | grep -qE '❯ 1\. [Y]es|[D]o you want to|[D]o you trust|[N]o, and tell Claude|requires [a]pproval|[R]esume from summary' \
+-    || printf '%s\n' "$lastline" | grep -qE '[E]nter to confirm|[E]sc to cancel|[T]ab to amend'; then printf 'waiting'
++  if   printf '%s\n' "$below" | grep -qE '❯ 1\. [Y]es|[D]o you want to|[D]o you trust|[T]rust this folder|[N]o, and tell Claude|requires [a]pproval|[R]esume from summary' \
++    || printf '%s\n' "$lastline" | grep -qE '[Ee]nter to confirm|[Ee]sc to cancel|[T]ab to amend'; then printf 'waiting'
+   # WORKING: the live spinner / tool line is PRESENT-tense with a running
+   # elapsed timer in parens — "Nucleating… (~1m 55s · ↓ 6.4k tokens)",
+   # "Running… (~5s · timeout 1m)". The finished line is PAST-tense with no
+@@ -1002,17 +1012,17 @@ held_cache_load() {
+   command -v jq >/dev/null 2>&1 || return 0
+   HELD_CACHE="$(jq -r '.held | to_entries[] | [.key,
+       (.value.until // 0 | tostring), (.value.held_at // 0 | tostring),
+-      (.value.owner // "" | tostring),
++      (.value.owner // "" | tostring), (.value.kind // "" | tostring),
+       (.value.release_condition // "no condition recorded" | tostring)]
+       | map(gsub("[\u001f\n]"; " ")) | join("\u001f")' \
+       "$HELD_FILE" 2>/dev/null || true)"
+   HELD_CACHED=1
+ }
+ held_cache_field() {  # <agent> <1-based field after the name> -> value, exit 1 if no row
+-  local l u h o r
+-  while IFS=$'\037' read -r l u h o r; do
++  local l u h o k r
++  while IFS=$'\037' read -r l u h o k r; do
+     [ "$l" = "$1" ] || continue
+-    case "$2" in 1) printf '%s\n' "$u" ;; 2) printf '%s\n' "$h" ;; 3) printf '%s\n' "$o" ;; 4) printf '%s\n' "$r" ;; esac
++    case "$2" in 1) printf '%s\n' "$u" ;; 2) printf '%s\n' "$h" ;; 3) printf '%s\n' "$o" ;; 4) printf '%s\n' "$r" ;; 5) printf '%s\n' "$k" ;; esac
+     return 0
+   done <<< "$HELD_CACHE"
+   return 1
+@@ -1061,6 +1071,10 @@ held_owner() { # agent -> the MECHANISM that placed the hold, or nothing (by han
+   if [ "$HELD_CACHED" = 1 ]; then held_cache_field "$1" 3 || true; return 0; fi
+   jq -r --arg a "$1" '.held[$a].owner // "" | tostring' "$HELD_FILE" 2>/dev/null || true
+ }
++held_kind() { # agent -> what kind of hold ("hibernation", "brake"), or nothing
++  if [ "$HELD_CACHED" = 1 ]; then held_cache_field "$1" 5 || true; return 0; fi
++  jq -r --arg a "$1" '.held[$a].kind // "" | tostring' "$HELD_FILE" 2>/dev/null || true
++}
+ 
+ # --- stopping a lane that is ALREADY RUNNING (#318, his ruling) -------------
+ #
+@@ -1176,10 +1190,29 @@ hold_record_deferral() {  # <lane> <until> <owner>
+ }
+ hold_clear_deferral() { rm -f "$(hold_deferral_file "${1:?}")" 2>/dev/null || true; }
+ 
++# Is a turn running in this lane? Read from its screen: idle | busy | unknown.
++# The boundary stamp says a turn ENDED once; it cannot say that none started
++# since, and a lane that was idle when the hold came never writes one. Idle
++# needs two looks a second apart, because between two tool calls a screen can
++# look idle for a moment. A screen this script cannot read is unknown, never
++# idle.
++hold_turn_state() {  # <lane>
++  local t look
++  for look in 1 2; do
++    [ "$look" = 1 ] || sleep 1
++    t="$(tm capture-pane -p -t "$1" 2>/dev/null || true)"
++    case "$(classify_text "$(printf '%s\n' "$t" | grep -v '^[[:space:]]*$' | tail -20 || true)")" in
++      working|waiting) echo busy; return 0 ;;
++    esac
++    compaction_safe_to_type "$t" || { echo unknown; return 0; }
++  done
++  echo idle
++}
++
+ # One held lane. Prints exactly what it did and why; never silent, because a
+ # lane that vanishes without a line is indistinguishable from one that died.
+ hold_enforce_one() {
+-  local a="$1" hu ha now waited owner hf clock rc
++  local a="$1" hu ha now waited owner hf clock rc turn
+   hu="$(held_until "$a")" || return 0              # not held — nothing to do
+   tm has-session -t "=$a" 2>/dev/null || return 0  # already down; the skip
+   pane_alive "$a" || return 0                      # in up_one covers restart
+@@ -1226,7 +1259,16 @@ hold_enforce_one() {
+     clock="$CONV_END"
+   fi
+ 
+-  if boundary_reached "$a"; then
++  turn="$(hold_turn_state "$a")"
++  if [ "$turn" = idle ]; then
++    echo "$a HELD — idle, no turn running; stopping it ($(held_reason "$a"))"
++    hold_stop_lane "$a"
++    return 0
++  fi
++  if [ "$turn" = busy ]; then
++    # A stamp here belongs to a turn that is over: another one has started.
++    boundary_clear "$a"
++  elif boundary_reached "$a"; then
+     # The clean case, and the one his ruling asks for: the lane is between
+     # turns, so nothing is in flight and nothing is lost.
+     echo "$a HELD — stopping at its turn boundary ($(held_reason "$a"))"
+@@ -1234,6 +1276,14 @@ hold_enforce_one() {
+     return 0
+   fi
+ 
++  # A parked lane that somebody woke is working because it was asked to. Its
++  # hold saves tokens, it does not enforce a limit, so it never costs a turn
++  # (mcp_hub.hold.hard_stop_due says the same to the lane).
++  if [ "$(held_kind "$a")" = hibernation ]; then
++    echo "$a HELD (parked), mid-turn — waiting for its turn boundary; a parked lane is never hard-stopped"
++    return 0
++  fi
++
+   # No boundary yet: the lane is mid-turn. Wait for it, up to his ten
+   # minutes, measured from when the hold was ASKED — not from when this pass
+   # first noticed, which would restart the clock every two minutes and the
+@@ -1503,7 +1553,8 @@ compaction_safe_to_type() {
+   [ "$(classify_text "$(printf '%s\n' "$t" | grep -v '^[[:space:]]*$' | tail -20 || true)")" = idle ]
+ }
+ 
+-# THE door both legs type through — the ask and the exec's slash command.
++# THE door everything automatic types through: the ask, the exec's slash
++# command, and heal's nudge and reconnect.
+ # Gated ONCE here, for every caller: gating the callers instead would leave
+ # whichever path is added next silently unguarded. In order:
+ #   1. a person in the way (pane_in_use): the ASK goes to the lane inbox and
+@@ -1516,9 +1567,13 @@ compaction_safe_to_type() {
+ #      above. An unsent line is visible and harmless; a pressed default is
+ #      neither. (`send-keys "<text>" Enter` in one call also makes tmux read
+ #      the literal as a KEY NAME wherever it matches one.)
+-compaction_type() {
+-  local a="$1" text="$2" mode="${3:-}" pane
+-  if pane_in_use "$a"; then
++# heal's two ask step 1 themselves, just before: each has its own answer to a
++# person in the way. For them exit 2 = nothing was typed; 1 = the text went in
++# and its Enter did not, or tmux failed.
++compaction_type() {  # <agent> <text> [ask|nudge|reconnect]
++  local a="$1" text="$2" mode="${3:-}" door=compaction_type untyped=1 pane
++  case "$mode" in nudge|reconnect) door="$mode"; untyped=2 ;; esac
++  if [ "$untyped" = 1 ] && pane_in_use "$a"; then
+     if [ "$mode" = ask ]; then
+       if lane_inbox_put "$a" compaction_type "$text"; then
+         echo "$a: pane in use ($IN_USE_BY) — the ask is left in its lane inbox for its next Stop"
+@@ -1532,9 +1587,9 @@ compaction_type() {
+   pane="$(tm capture-pane -p -t "$a" 2>/dev/null || true)"
+   if ! compaction_safe_to_type "$pane"; then
+     echo "!! $a: NOT typing — the pane is not claude's idle chrome (an unrecognised dialog, a live turn, or a screen that cannot be read)" >&2
+-    return 1
++    return "$untyped"
+   fi
+-  ledger_note "$a" compaction_type squad "$text"
++  ledger_note "$a" "$door" squad "$text"
+   tmt send-keys -l -t "$a" "$text" 2>/dev/null || return 1
+   sleep 1
+   pane="$(tm capture-pane -p -t "$a" 2>/dev/null || true)"
+@@ -1860,6 +1915,12 @@ hold_release_pass() {
+       rm -f "$f" 2>/dev/null || true   # already back by some other route
+       continue
+     fi
++    # Two stops, and only one of them is ending. The hand's stands.
++    if [ -e "$(want_down_flag "$a")" ]; then
++      echo "$a: held, and also stopped by hand — leaving it down"
++      rm -f "$f" 2>/dev/null || true
++      continue
++    fi
+     if ! why="$(held_mirror_fresh)"; then
+       echo "!! $a: hold-stopped, but the held-lanes mirror is $why — not restarting, flag kept (release fails closed)" >&2
+       continue
+@@ -1884,8 +1945,14 @@ hold_release_pass() {
+     case " $args " in
+       *" $RESUME_FLAG "*)
+         echo "$a RELEASED — restarting with $RESUME_FLAG (conversation kept)"
+-        rm -f "$f" 2>/dev/null || true
+-        up_one "$a" ;;
++        # The flag is the only record that this lane is owed a start, so it
++        # goes when the lane is up and not before. A failure costs this lane
++        # one pass; it must not end the pass for the lanes after it.
++        if up_one "$a"; then
++          rm -f "$f" 2>/dev/null || true
++        else
++          echo "!! $a: released, but it did NOT start — flag kept, the next pass tries again" >&2
++        fi ;;
+       *)
+         # Named, never silent, and NOT restarted: starting it without the
+         # flag would come back blank, which is a lost conversation reported
+@@ -1930,14 +1997,31 @@ hold_enforce_pass() {
+ # bug rather than fix it. Heal's door (relaunch_agent) writes nothing — heal
+ # resurrecting a lane is not the operator saying "I want this running".
+ 
++# The placement rows, asked once when many lanes are about to be looked up.
++# PLACEMENTS_RC: 0 read, 1 no hub on this box, 3 the hub could not be read.
++PLACEMENTS=""; PLACEMENTS_RC=""
++placements_load() {
++  local hb
++  PLACEMENTS=""; PLACEMENTS_RC=1
++  hb="$(hub_bin)" || return 0
++  [ -n "$hb" ] || return 0
++  if PLACEMENTS="$("$hb" placements list </dev/null 2>/dev/null)"; then
++    PLACEMENTS_RC=0
++  else
++    PLACEMENTS=""; PLACEMENTS_RC=3
++  fi
++}
++
+ # The one placement id for this seat (the `placements list` columns: id seat
+-# machine ...). Nothing for a lane with no placement; REFUSES on two —
++# machine ...). Exit 1 for a lane with no placement; REFUSES on two (exit 2) —
+ # picking either would write lifecycle intent to an arbitrary machine's seat.
++# Exit 3 when the hub could not be read: that is not "no placement", and a
++# caller that took it for one would act on a lane the edge may own.
+ placement_id() {  # <seat>
+-  local hb ids n
+-  hb="$(hub_bin)" || return 1
+-  [ -n "$hb" ] || return 1
+-  ids="$("$hb" placements list </dev/null 2>/dev/null | awk -v s="$1" '$2 == s {print $1}' || true)"
++  local ids n
++  [ -n "$PLACEMENTS_RC" ] || placements_load   # in $(...), so asked afresh each time
++  [ "$PLACEMENTS_RC" = 0 ] || return "$PLACEMENTS_RC"
++  ids="$(printf '%s\n' "$PLACEMENTS" | awk -v s="$1" '$2 == s {print $1}' || true)"
+   [ -n "$ids" ] || return 1
+   n="$(printf '%s\n' "$ids" | grep -c . || true)"
+   if [ "$n" -gt 1 ]; then
+@@ -1951,8 +2035,12 @@ placement_id() {  # <seat>
+ # watching, so a hub failure must not abort it — but an intent that silently
+ # failed to stick is the bug being fixed, not a quieter version of it.
+ set_placement_intent() {  # <seat> <running|stopped>
+-  local seat="$1" want="$2" id hb
+-  id="$(placement_id "$seat")" || return 0
++  local seat="$1" want="$2" id hb rc=0
++  id="$(placement_id "$seat")" || rc=$?
++  if [ "$rc" = 3 ]; then
++    echo "!! $seat: the hub could not be read, so it was NOT told to want this seat $want — if the seat has a placement, the edge will undo this act. Say it again once the hub answers" >&2
++  fi
++  [ "$rc" = 0 ] || return 0
+   hb="$(hub_bin)" || return 0
+   if "$hb" placements set "$id" "$want" </dev/null >/dev/null 2>&1; then
+     echo "$seat: placement $id want=$want"
+@@ -1963,8 +2051,49 @@ set_placement_intent() {  # <seat> <running|stopped>
+ }
+ 
+ # A hand's stop: the local marker the supervisor reads, beside the placement.
++# Empty when one lane was stopped; "down" (and "placed", when its placement
++# was told too) when `squad down` stopped them all, so `up` can take back
++# exactly that.
+ want_down_flag() { echo "$HOME/.mcp-hub/want-down-$(safe_name "$1")"; }
+ 
++# `down` is a hand's stop for every lane in tmux, so it says what `stop` says.
++# A container seat keeps running through it and is left alone.
++down_intent() {
++  local a f row told=0
++  mkdir -p "$HOME/.mcp-hub" 2>/dev/null || true
++  placements_load
++  for a in $(agents); do
++    container_of "$a" >/dev/null && continue
++    f="$(want_down_flag "$a")"
++    rm -f "$(hold_stopped_flag "$a")" "$(hold_hand_flag "$a")" 2>/dev/null || true
++    [ -e "$f" ] || echo down > "$f" 2>/dev/null || true
++    if [ "$PLACEMENTS_RC" = 3 ]; then
++      [ "$told" = 1 ] || echo "!! the hub could not be read, so it was NOT told these seats are down — the edge will start the ones it has placements for. Run '$CMD down' again once the hub answers" >&2
++      told=1
++      continue
++    fi
++    # Only a row that still wants it up: `want <desired>` is columns 4 and 5.
++    row="$(printf '%s\n' "$PLACEMENTS" | awk -v s="$a" '$2 == s && $5 != "stopped"' || true)"
++    [ -n "$row" ] || continue
++    [ "$(cat "$f" 2>/dev/null || true)" != down ] || echo "down placed" > "$f" 2>/dev/null || true
++    set_placement_intent "$a" stopped
++  done
++  PLACEMENTS=""; PLACEMENTS_RC=""
++}
++
++# `up` starts the squad-class lanes itself. For the others it takes back the
++# mark `down` left, and nothing a hand put there.
++undo_down_intent() {
++  local a f
++  for a in $(agents); do
++    f="$(want_down_flag "$a")"
++    case "$(cat "$f" 2>/dev/null || true)" in
++      "down placed") rm -f "$f" 2>/dev/null || true; set_placement_intent "$a" running ;;
++      down)          rm -f "$f" 2>/dev/null || true ;;
++    esac
++  done
++}
++
+ # --- supervise: a faculty lane that stops comes back, and only then ---------
+ #
+ # Bar 414: `up` skips faculty by design and heal demands a live session before
+@@ -1979,7 +2108,7 @@ want_down_flag() { echo "$HOME/.mcp-hub/want-down-$(safe_name "$1")"; }
+ # retried inside the grace window, so claude failing to boot cannot become a
+ # respawn every two minutes.
+ supervise_pass() {
+-  local a s lm gmin
++  local a s lm gmin pid rc
+   for a in $(agents); do
+     s="$(safe_name "$a")"
+     [ -e "$HOME/.mcp-hub/supervise-$s" ] || continue
+@@ -1996,11 +2125,15 @@ supervise_pass() {
+       continue
+     fi
+     tm has-session -t "=$a" 2>/dev/null && continue    # live — nothing to do
+-    local pid
+-    if pid="$(placement_id "$a")"; then
+-      echo "$a: supervised, but placed ($pid) — the edge reconciler owns its lifecycle"
+-      continue
+-    fi
++    rc=0
++    pid="$(placement_id "$a")" || rc=$?
++    case "$rc" in
++      0) echo "$a: supervised, but placed ($pid) — the edge reconciler owns its lifecycle"
++         continue ;;
++      1) ;;   # no placement: this lane is ours to start
++      *) echo "!! $a: supervised and DOWN, but the hub cannot say whether the edge owns it — not starting it this pass" >&2
++         continue ;;
++    esac
+     if ! has_resume "$a"; then
+       echo "!! $a: supervised and DOWN, but its roster lacks $RESUME_FLAG — NOT starting it (it would come back with no conversation). Fix: $CMD resume on $a" >&2
+       continue
+@@ -2047,9 +2180,11 @@ up_one() {
+     # client; a narrow attached client shrinks it further) — wide panes keep
+     # startup dialogs unwrapped for the dance + classify greps (dash already
+     # launches at 220x60 for the same reason).
+-    systemd-run --user --slice="$SLICE" --scope -q tmux -L "$SOCK" new-session -d -s "$a" -c "$dir" -x 220 -y 60
++    systemd-run --user --slice="$SLICE" --scope -q tmux -L "$SOCK" new-session -d -s "$a" -c "$dir" -x 220 -y 60 \
++      || { echo "!! $a: tmux could not open a session" >&2; return 1; }
+   else
+-    tm new-session -d -s "$a" -c "$dir" -x 220 -y 60
++    tm new-session -d -s "$a" -c "$dir" -x 220 -y 60 \
++      || { echo "!! $a: tmux could not open a session" >&2; return 1; }
+   fi
+   # Tab badging depends on tmux EMITTING titles, and the global set-titles
+   # flag defaults OFF — dev only worked via a hand-edited ~/.tmux.conf, and
+@@ -2108,30 +2243,55 @@ short_label() {  # <agent> [sanitized-host]
+ # Identity is DERIVED by the hub cli (repo-hostname / org/repo from the git
+ # remote); this machine-local list is the only thing that opts a repo in.
+ # Users never edit it — add/rm maintain it.
+-optin_project() {
+-  local verb="$1" proj="$2" cfg="$HOME/.mcp-hub/config.json"
+-  mkdir -p "$HOME/.mcp-hub"
+-  python3 - "$cfg" "$verb" "$proj" <<'PYEOF'
+-import json, pathlib, sys
+-cfg, verb, proj = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    assert isinstance(data, dict)
+-except Exception:
+-    data = {}
++optin_project() { hub_config_edit "$1" "$2"; }
++
++# The one writer of ~/.mcp-hub/config.json in this script. That file also holds
++# the name endings that keep two clones apart, so a writer that cannot read it
++# STOPS: written back as an empty one, every lane here leaves the hub and two
++# clones take one name. A missing file starts empty. The new file is swapped in
++# whole, under a lock, so no reader sees half of it and no writer loses another's
++# change. Same rule in transport-recv and in cli.py's _edit_hub_config.
++hub_config_edit() {  # add|remove <org/repo>  |  forget-suffix <worktree>
++  python3 - "$HOME/.mcp-hub/config.json" "$1" "$2" <<'PYEOF'
++import fcntl, json, os, pathlib, shutil, sys, tempfile
++link, verb, what = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
++link.parent.mkdir(parents=True, exist_ok=True)
++lock = open(f"{link}.lock", "w")
++fcntl.flock(lock, fcntl.LOCK_EX)
++cfg = pathlib.Path(os.path.realpath(link))
++data = {}
++if cfg.exists():
++    try:
++        data = json.loads(cfg.read_text(encoding="utf-8"))
++        if not isinstance(data, dict):
++            raise ValueError("not a JSON object")
++    except (OSError, ValueError) as err:
++        sys.exit(f"!! {link} cannot be read ({err}) - left as it is. Mend it by hand, then run this again.")
+ projects = data.get("projects")
+-if not isinstance(projects, list):
+-    projects = []
+-changed = False
+-if verb == "add" and proj not in projects:
+-    projects.append(proj); changed = True
+-    print(f"hub opt-in: {proj}")
+-elif verb == "remove" and proj in projects:
+-    projects.remove(proj); changed = True
+-    print(f"hub opt-out: {proj}")
+-if changed:
+-    data["projects"] = projects
+-    cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
++projects = projects if isinstance(projects, list) else []
++suffixes = data.get("workspaces")
++suffixes = suffixes if isinstance(suffixes, dict) else {}
++said = ""
++if verb == "add" and what not in projects:
++    data["projects"] = projects + [what]
++    said = f"hub opt-in: {what}"
++elif verb == "remove" and what in projects:
++    data["projects"] = [p for p in projects if p != what]
++    said = f"hub opt-out: {what}"
++elif verb == "forget-suffix" and any(
++        os.path.normpath(k) == os.path.normpath(what) for k in suffixes):
++    data["workspaces"] = {k: v for k, v in suffixes.items()
++                          if os.path.normpath(k) != os.path.normpath(what)}
++else:
++    raise SystemExit(0)
++fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
++with os.fdopen(fd, "w", encoding="utf-8") as fh:
++    fh.write(json.dumps(data, indent=2) + "\n")
++if cfg.exists():
++    shutil.copymode(cfg, tmp)
++os.replace(tmp, cfg)
++if said:
++    print(said)
+ PYEOF
+ }
+ 
+@@ -2463,8 +2623,8 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
+         local upproj
+         upproj="${wantproj:-$(marker_project "$dir")}"
+         [ -n "$upproj" ] || upproj="folder/$(sanitize_ident "$(basename "$dir")")"
++        optin_project add "$upproj" >/dev/null || return 1
+         write_hub_marker "$dir" "$owner" "$upproj"
+-        optin_project add "$upproj" >/dev/null 2>&1 || true
+         n_seeded="$(seed_hub_tool_permissions "$dir")"
+         [ "${n_seeded:-0}" = 0 ] || echo "pre-approved $n_seeded hub tool(s) for $dir/.claude/settings.local.json — a woken agent must not stall on an approval dialog"
+         # arm_comms rather than a second roster writer: it is the one place
+@@ -2490,7 +2650,7 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
+   # existing scratch agents are named.
+   proj="$(worktree_project "$dir" 2>/dev/null || true)"
+   if [ -n "$proj" ]; then
+-    optin_project add "$proj" >/dev/null 2>&1 || true
++    optin_project add "$proj" >/dev/null || return 1
+     name="$(mcp-hub identity --cwd "$dir" --any 2>/dev/null || true)"
+   fi
+   # An explicit name WINS over both — it is the hub's assignment, and the
+@@ -2513,8 +2673,8 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
+   # permanently-offline row.
+   if [ -n "$wanthub" ] && [ -z "$proj" ]; then
+     proj="${wantproj:-folder/$(sanitize_ident "$(basename "$dir")")}"
++    optin_project add "$proj" >/dev/null || return 1
+     write_hub_marker "$dir" "$name" "$proj"
+-    optin_project add "$proj" >/dev/null 2>&1 || true
+     n_seeded="$(seed_hub_tool_permissions "$dir")"
+     [ "${n_seeded:-0}" = 0 ] || echo "pre-approved $n_seeded hub tool(s) for $dir/.claude/settings.local.json — a woken agent must not stall on an approval dialog"
+     echo "hub identity: $name  (project $proj, via marker — no git remote to derive from)"
+@@ -2550,7 +2710,7 @@ add_agent() {  # squad add <org>/<repo> — clone/pull, opt in, enroll/migrate u
+   [ -d "$dest" ] || { echo "!! clone failed for $spec"; return 1; }
+   # derived identity: name = <repo>-<hostname>, project = <org>/<repo>
+   name="$(sanitize_ident "$(basename "$dest")-$(hostname)")"
+-  optin_project add "${spec%.git}"
++  optin_project add "${spec%.git}" || return 1
+   migrate_roster_name "$dest" "$name"              # legacy-name line for this worktree -> derived
+   if agents | grep -qxF -- "$name"; then echo "'$name' enrolled -> $dest"; return 0; fi
+   mkdir -p "$(dirname "$CONF")"
+@@ -2611,7 +2771,7 @@ rm_agent() {   # squad rm [agent] — exact inverse of add: session, roster, opt
+         echo "hub opt-in KEPT: $proj — still used by '$sib'"
+         optnote=" (hub opt-in kept — shared with '$sib')"
+       else
+-        optin_project remove "$proj"
++        optin_project remove "$proj" || true
+       fi
+     fi
+   fi
+@@ -2957,29 +3117,6 @@ transport_gate() {
+   return 0
+ }
+ 
+-# Register a per-worktree identity suffix (machine-local, keyed by path, so
+-# it is clone-local by construction — it can never be committed and dragged
+-# to another clone the way the old marker was).
+-register_ws_suffix() {
+-  python3 - "$HOME/.mcp-hub/config.json" "$1" "$2" <<'PYEOF'
+-import json, pathlib, sys
+-cfg, path, suffix = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+-cfg.parent.mkdir(parents=True, exist_ok=True)
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    assert isinstance(data, dict)
+-except Exception:
+-    data = {}
+-ws = data.get("workspaces")
+-if not isinstance(ws, dict):
+-    ws = {}
+-ws[path] = suffix
+-data["workspaces"] = ws
+-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+-print(f"  identity suffix: {suffix}")
+-PYEOF
+-}
+-
+ # Pre-seed the destination's trust + MCP approval. The launch dance
+ # deliberately does NOT auto-answer the folder-trust dialog (auto-trusting
+ # arbitrary repo content defeats the point of the prompt), and a transported
+@@ -3644,25 +3781,7 @@ for k, v in ws.items():
+ PYEOF
+ }
+ 
+-unregister_ws_suffix() {
+-  python3 - "$HOME/.mcp-hub/config.json" "$1" <<'PYEOF'
+-import json, os, pathlib, sys
+-cfg, path = pathlib.Path(sys.argv[1]), sys.argv[2]
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    assert isinstance(data, dict)
+-except Exception:
+-    raise SystemExit(0)
+-ws = data.get("workspaces")
+-if not isinstance(ws, dict):
+-    raise SystemExit(0)
+-want = os.path.normpath(path)
+-for k in [k for k in ws if os.path.normpath(k) == want]:
+-    del ws[k]
+-data["workspaces"] = ws
+-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+-PYEOF
+-}
++unregister_ws_suffix() { hub_config_edit forget-suffix "$1"; }
+ 
+ # Is any REMAINING roster row on this project? Teardown must not opt the repo
+ # out of the hub while an original clone of it still lives here — that would
+@@ -3677,9 +3796,44 @@ project_still_present() {  # any OTHER enrolled agent still in this hub project?
+   return 1
+ }
+ 
++# May this clone's folder leave its place? transport_gate asks about the branch
++# that is checked out; what is on disk also holds the other branches and the
++# stash, and those exist nowhere else.
++removal_gate() {
++  local dir="$1" b
++  transport_gate "$dir" || return 1
++  if git -C "$dir" rev-parse -q --verify refs/stash >/dev/null; then
++    echo "a stash that was never pushed"; return 1
++  fi
++  for b in $(git -C "$dir" for-each-ref --format='%(refname:short)' refs/heads); do
++    [ "$(git -C "$dir" rev-list --count "refs/heads/$b" --not --remotes)" = 0 ] \
++      || { echo "unpushed commit(s) on branch $b"; return 1; }
++  done
++  # A worktree and its clone find each other by absolute path: moving one side
++  # breaks the other. One whose folder is already gone holds nothing up.
++  while IFS= read -r b; do
++    [ ! -d "$b" ] || [ "$b" -ef "$dir" ] || { echo "a git worktree hangs off it ($b)"; return 1; }
++  done < <(git -C "$dir" worktree list --porcelain | sed -n 's/^worktree //p')
++}
++
++# Move a clone and Claude's folder for it into a dated box, and say where. A
++# teardown deletes nothing, and nothing empties these boxes by itself: that is
++# the operator's to do.
++set_clone_aside() {  # <agent> <worktree> -> the box on stdout
++  local a="$1" dir="$2" state root="$HOME/.mcp-hub/removed" box
++  state="$(dest_state_dir "$HOME" "$dir")"
++  mkdir -p "$root" && box="$(mktemp -d "$root/$(date +%Y%m%d-%H%M%S)-$a-XXXX")" || return 1
++  printf 'removed by squad teardown, %s\nagent:  %s\ncode/   was %s\nclaude/ was %s\n' \
++    "$(date -u +%Y-%m-%dT%H:%MZ)" "$a" "$dir" "$state" > "$box/WHERE-IT-WAS.txt" || return 1
++  mv "$dir" "$box/code" || return 1
++  [ ! -d "$state" ] || mv "$state" "$box/claude" \
++    || echo "!! $a: Claude's folder could not be moved and is still at $state" >&2
++  printf '%s\n' "$box"
++}
++
+ teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
+   local ws="$1" del="$2" dry="$3" rmws="$4"
+-  local a d sfx r list plan_del="" plan_un="" proj safe state
++  local a d sfx r list plan_del="" proj safe box ignored rc=0
+   ws="$(untilde "$ws")"
+   [ -f "$ws" ] || { echo "!! no such workspace file: $ws" >&2; return 1; }
+   list="$(ws_agents "$ws")"
+@@ -3691,17 +3845,17 @@ teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
+     sfx="$(ws_suffix_of "$d")"
+     if [ "$del" = 0 ]; then
+       printf '  UNENROL  %-30s %s\n' "$a" "(code left in place)"
+-      plan_un="$plan_un $a"
+     elif [ -z "$sfx" ]; then
+       printf '  UNENROL  %-30s %s\n' "$a" "not a transported clone — code left in place"
+-      plan_un="$plan_un $a"
+-    elif ! r="$(transport_gate "$d" 2>/dev/null)"; then
++    elif ! r="$(removal_gate "$d" 2>/dev/null)"; then
+       printf '  UNENROL  %-30s %s\n' "$a" "$r — code left in place"
+-      plan_un="$plan_un $a"
+     else
+-      printf '  DELETE   %-30s %s\n' "$a" "$d"
++      printf '  REMOVE   %-30s %s\n' "$a" "$d (moved to ~/.mcp-hub/removed, not deleted)"
+       printf '           %-30s %s\n' "" "+ $(dest_state_dir "$HOME" "$d")"
+-      printf '           %-30s %s\n' "" "+ its trust entry in ~/.claude.json"
++      printf '           %-30s %s\n' "" "+ its trust entry in ~/.claude.json (this one is deleted)"
++      ignored="$(git -C "$d" ls-files --others --ignored --exclude-standard --directory)"
++      [ -z "$ignored" ] || printf '           %-30s %s\n' "" \
++        "+ $(printf '%s\n' "$ignored" | wc -l) ignored file(s) or folder(s) that are on no remote: $(printf '%s\n' "$ignored" | head -20 | tr '\n' ' ')"
+       plan_del="$plan_del $a"
+     fi
+   done
+@@ -3726,34 +3880,67 @@ teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
+     rm -f "$HOME/.mcp-hub/heartbeat-$safe.pid" "$HOME/.mcp-hub/status-$safe.json"
+     case " $plan_del " in
+       *" $a "*)
+-        state="$(dest_state_dir "$HOME" "$d")"
+-        rm -rf "$d" "$state"
+-        unregister_ws_suffix "$d"
+-        echo "  deleted $a ($d)"
+-        unseed_claude_trust "$d"
++        # Asked again now that its session is stopped: the plan is minutes old
++        # when somebody read it first, and the lane may have worked since.
++        if ! r="$(removal_gate "$d" 2>/dev/null)"; then
++          echo "  unenrolled $a ($r — code at $d left in place)"
++        elif box="$(set_clone_aside "$a" "$d")"; then
++          unregister_ws_suffix "$d" || rc=1
++          echo "  moved $a ($d) to $box"
++          unseed_claude_trust "$d"
++        else
++          echo "!! $a: could not be moved — code at $d left in place" >&2
++          rc=1
++        fi
+         ;;
+       *) echo "  unenrolled $a (code at $d left in place)" ;;
+     esac
+     # Opt out only when nothing else on this box still uses the project.
+-    [ -n "$proj" ] && ! project_still_present "$proj" && optin_project remove "$proj"
++    [ -n "$proj" ] && ! project_still_present "$proj" && { optin_project remove "$proj" || true; }
+   done
+ 
+   if [ "$rmws" = 1 ]; then
+     rm -f "$ws" && echo "  removed workspace file $ws"
+   fi
++  [ "$rc" = 0 ] || { echo "!! $(ws_label "$ws") torn down, except for what is named above" >&2; return 1; }
+   echo "done — $(ws_label "$ws") torn down"
+ }
+ 
+-handoff() {
+-  local a="$1" dir cur
+-  dir="$(untilde "$(field "$a" 2)")"; cur="$(git -C "$dir" branch --show-current)"
+-  if ! git -C "$dir" diff --quiet || ! git -C "$dir" diff --cached --quiet || [ -n "$(git -C "$dir" ls-files --others --exclude-standard)" ]; then
+-    local wip="wip/$a-$(date +%Y%m%d-%H%M)"
+-    git -C "$dir" checkout -b "$wip"; git -C "$dir" add -A; git -C "$dir" commit -m "WIP handoff ($a)"; git -C "$dir" push -u origin "$wip"
+-    echo "$a: WIP pushed on $wip (from $cur)"
+-  else
+-    git -C "$dir" push origin "$cur" 2>/dev/null || true; echo "$a: clean — pushed $cur"
++# Everything here leaves the machine, so nothing goes that nobody was asked
++# about: `git add -A` takes every file git was not told to ignore, and a key
++# file nobody thought to ignore is exactly that.
++handoff() { # handoff <agent> [yes]
++  local a="$1" yes="${2:-}" dir cur new out wip
++  dir="$(untilde "$(field "$a" 2)")"; cur="$(git -C "$dir" branch --show-current)" || return 1
++  new="$(git -C "$dir" ls-files --others --exclude-standard)" || return 1
++  if [ -n "$new" ]; then
++    echo "$a: files git does not track yet:"
++    printf '%s\n' "$new" | sed 's/^/     /'
++    if [ -z "$yes" ]; then
++      echo "!! nothing was committed or pushed. '$CMD handoff $a --yes' pushes these files too;" >&2
++      echo "   or put the ones that must stay here in .gitignore first." >&2
++      return 1
++    fi
++  fi
++  if [ -z "$new" ] && git -C "$dir" diff --quiet && git -C "$dir" diff --cached --quiet; then
++    [ -n "$cur" ] || { echo "!! $a: clean, but not on a branch — nothing was pushed" >&2; return 1; }
++    if out="$(git -C "$dir" push origin "$cur" 2>&1)"; then
++      echo "$a: clean — pushed $cur"; return 0
++    fi
++    printf '%s\n' "$out" >&2
++    echo "!! $a: clean, but $cur was NOT pushed" >&2
++    return 1
++  fi
++  wip="wip/$a-$(date +%Y%m%d-%H%M)"
++  git -C "$dir" checkout -b "$wip" && git -C "$dir" add -A \
++    && git -C "$dir" commit -m "WIP handoff ($a)" || {
++      echo "!! $a: the work could not be committed on $wip — nothing was pushed" >&2; return 1; }
++  if ! git -C "$dir" push -u origin "$wip"; then
++    echo "!! $a: NOT pushed. The work is committed here, on $wip (from $cur)." >&2
++    echo "   Once the remote answers: git -C $dir push -u origin $wip" >&2
++    return 1
+   fi
++  echo "$a: WIP pushed on $wip (from $cur)"
+ }
+ 
+ # Agent-taking verbs omit the name to mean "the agent for $PWD" (need_agent).
+@@ -3766,7 +3953,8 @@ case "${1:-help}" in
+             # Projects migration as "up starts exactly one agent per run".
+             for a in $(squad_agents); do
+               up_one "$a" || echo "!! $a: failed to come up — continuing with the rest" >&2
+-            done ;;
++            done
++            undo_down_intent ;;
+   restart)  shift; mode=""; a_arg=""
+             for t in "$@"; do case "$t" in
+               --fresh)  mode=fresh ;;
+@@ -3778,6 +3966,8 @@ case "${1:-help}" in
+             # Same daemon retirement as relaunch_agent — an operator restart
+             # must also land daemon code, not just the agent's.
+             kill_daemon "$a"
++            # A restart is a hand saying "I want this running", like start.
++            rm -f "$(want_down_flag "$a")" 2>/dev/null || true
+             # One-off launch-args override — the roster is never modified here.
+             rargs="$(field "$a" 4)"
+             case "$mode" in
+@@ -3839,16 +4029,19 @@ case "${1:-help}" in
+             # placement is told to WANT it down, and the local supervisor's
+             # marker says the same — a hand's stop must outlive the next pass
+             # of everything that restarts lanes. A stop also spends a hand
+-            # start made under a hold.
++            # start made under a hold, and the restart a hold still owed it.
+             mkdir -p "$HOME/.mcp-hub" 2>/dev/null
+             : > "$(want_down_flag "$a")" 2>/dev/null || true
+-            rm -f "$(hold_hand_flag "$a")" 2>/dev/null || true
++            rm -f "$(hold_hand_flag "$a")" "$(hold_stopped_flag "$a")" 2>/dev/null || true
+             set_placement_intent "$a" stopped
+             if ! tm has-session -t "=$a" 2>/dev/null; then echo "$a already down"; exit 0; fi
+             tm kill-session -t "=$a"
+             kill_daemon "$a"
+             echo "stopped $a (conversation kept — resume with: $CMD start $a  or  $CMD restart $a --resume)" ;;
+-  down)     tm kill-server 2>/dev/null || true
++  down)     # INTENT first, as in stop: a stop nobody recorded is undone by
++            # the next pass of everything that restarts lanes.
++            down_intent
++            tm kill-server 2>/dev/null || true
+             # The keep-alive daemons are detached (they outlive tmux), so kill
+             # them explicitly via their pidfiles and clear the stale claim.
+             for a in $(agents); do kill_daemon "$a"; done ;;
+@@ -4092,7 +4285,13 @@ case "${1:-help}" in
+               # Only the daemon respawn is pane-free, so it stays unguarded.
+               # (2026-07-20: learned the hard way — this path restarted the hub
+               # agent mid-turn while it was building this very feature.)
++              # "idle" is also what classify_text says of a screen it does not
++              # know, so claude's own footer must be there as well.
+               st="$(classify_agent "$a")"
++              if [ "$st" = idle ] \
++                && ! compaction_safe_to_type "$(tm capture-pane -p -t "$a" 2>/dev/null || true)"; then
++                st="on a screen heal does not know (open it and look)"
++              fi
+               struck=0; if [ -n "$(find "$flag" -mmin -10 2>/dev/null)" ]; then struck=1; fi
+               idle=0; if [ "$st" = "idle" ]; then idle=1; fi
+               nudges="$(tr -d '[:space:]' 2>/dev/null < "$ncnt" || true)"
+@@ -4156,10 +4355,9 @@ case "${1:-help}" in
+                   echo "$a: unwakeable, pane in use ($IN_USE_BY) — /mcp reconnect waits for a quiet pass"
+                 else
+                   echo "$a: unwakeable on hub — typing /mcp reconnect hub (reopens its wake stream; conversation kept)"
+-                  ledger_note "$a" reconnect squad "/mcp reconnect hub"
+-                  type_line "$a" "/mcp reconnect hub" \
+-                    || echo "!! $a: reconnect send-keys failed/timed out (pane wedged?) — skipping" >&2
+-                  printf '%s\n' "$(( reconnects + 1 ))" > "$rcnt" 2>/dev/null || true
++                  rc=0; compaction_type "$a" "/mcp reconnect hub" reconnect || rc=$?
++                  [ "$rc" != 1 ] || echo "!! $a: reconnect not delivered — skipping" >&2
++                  [ "$rc" = 2 ] || printf '%s\n' "$(( reconnects + 1 ))" > "$rcnt" 2>/dev/null || true
+                 fi
+                 ;;
+               nudge)
+@@ -4191,11 +4389,12 @@ case "${1:-help}" in
+                   # A wedged pane must cost this ONE nudge, not the whole pass
+                   # (2026-07-23: an unbounded send-keys here hung heal 2h28m and
+                   # blocked all post-deploy recovery behind it).
+-                  ledger_note "$a" nudge squad "$nudge"
+-                  type_line "$a" "$nudge" \
+-                    || echo "!! $a: nudge send-keys failed/timed out (pane wedged?) — skipping" >&2
+-                  touch "$flag"
+-                  printf '%s\n' "$(( nudges + 1 ))" > "$ncnt" 2>/dev/null || true
++                  rc=0; compaction_type "$a" "$nudge" nudge || rc=$?
++                  [ "$rc" != 1 ] || echo "!! $a: nudge not delivered — skipping" >&2
++                  if [ "$rc" != 2 ]; then   # 2: nothing typed, so no strike and no charge
++                    touch "$flag"
++                    printf '%s\n' "$(( nudges + 1 ))" > "$ncnt" 2>/dev/null || true
++                  fi
+                 fi
+                 ;;
+               *)
+@@ -5521,7 +5720,14 @@ print("\n".join(r[2] for r in rows))
+                 rows="$(board_scan)"; printf '\033[2J\033[H'; board_paint "$rows"; sleep 3
+               done
+             else board_paint "$(board_scan)"; fi ;;
+-  handoff)  a="$(need_agent "${2:-}")" || exit 1; handoff "$a" ;;
++  handoff)  shift; a_arg=""; yes_arg=""   # squad handoff [agent] [--yes]
++            for x in "$@"; do case "$x" in
++              --yes) yes_arg=yes ;;
++              -*)    echo "!! unknown handoff flag '$x' (valid: --yes)" >&2; exit 1 ;;
++              *)     a_arg="$x" ;;
++            esac; done
++            a="$(need_agent "$a_arg")" || exit 1
++            handoff "$a" "$yes_arg" || exit 1 ;;
+   transport) # squad transport <agent|all|workspace <ws>> --to <file.code-workspace>
+              #                 [--dest <dir>] [--host <h>] [--port N] [--rsh <cmd>] [--dry-run]
+             shift; ws_arg=""; dest_arg=""; a_arg=""; host_arg=""; port_arg=""; rsh_arg=""; dry=0; from_ws=""; bootstrap=0
+@@ -6037,7 +6243,8 @@ interact
+                                 /model <name> and confirms the cache-invalidation prompt
+                                 for you (via answer's fail-closed parser)
+   $CMD args [agent] "..."       set the agent's DEFAULT launch args (roster; used by up/restart/heal)
+-  $CMD handoff [agent]          commit WIP to wip/<agent>-<date> + push (before switching machines)
++  $CMD handoff [agent] [--yes]  commit WIP to wip/<agent>-<date> + push (before switching machines).
++                                Files git does not track yet are listed, and go only with --yes
+ 
+ workspaces (a "workspace" is a .code-workspace file; the cockpit shows a tab per folder in it)
+   $CMD add-folder <dir> [--to <ws>] [--name <agent>] [--hub] [--project <p>]
+@@ -6078,7 +6285,10 @@ workspaces (a "workspace" is a .code-workspace file; the cockpit shows a tab per
+                                 --delete-worktrees only ever removes TRANSPORTED CLONES — an
+                                 agent with no transport-registered identity suffix is
+                                 unenrolled and left on disk, so this cannot delete an
+-                                original. Clones with unpushed work are kept too, and named.
++                                original. Clones with unpushed work, on any branch or in a
++                                stash, are kept too, and named. The others are MOVED to
++                                ~/.mcp-hub/removed/<date>-<agent>, with Claude's folder for
++                                them; nothing empties that by itself.
+                                 Anything destructive needs --yes; without it you get the dry
+                                 run and a refusal.
+   $CMD ext-align                name the cockpit extension's install dir after its manifest
+@@ -6116,6 +6326,7 @@ remote access: --remote-control is armed automatically at launch too, for EVERY
+   lane gains it when IT is next restarted; a lane nobody restarts is untouched.
+   To keep a lane OFF remote access, add it to "remote_exclude" in
+   ~/.mcp-hub/config.json: { "remote_exclude": ["grandpa-dev-vm-1"] }
++  If that file or list can't be read, no lane is given it, and the launch says so.
+ EOF
+   ;;
+ esac
+diff --git a/squad/transport-recv b/squad/transport-recv
+index f4de48a6238c36af1367b30511810722f9ec7222..dbd719e916d2b7c7c3907bcadd259257e4bc3c4f 100755
+--- a/squad/transport-recv
++++ b/squad/transport-recv
+@@ -25,26 +25,46 @@ CONF="${SQUAD_CONF:-$HOME/.config/squad/squad.conf}"
+ command -v python3 >/dev/null || { echo "!! no python3 on this host"; exit 1; }
+ 
+ # 1. identity suffix FIRST — every later step derives the same name from it.
+-python3 - "$HOME/.mcp-hub/config.json" "$DEST" "$SUFFIX" "$PROJECT" <<'PY'
+-import json, pathlib, sys
+-cfg, dest, suffix, project = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+-cfg.parent.mkdir(parents=True, exist_ok=True)
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    assert isinstance(data, dict)
+-except Exception:
+-    data = {}
++#    config.json also holds every OTHER lane's opt-in and name ending, so one
++#    that cannot be read stops this here (squad's hub_config_edit: same rule).
++hub_config() {  # wire | unwire
++  python3 - "$HOME/.mcp-hub/config.json" "$1" "$DEST" "$SUFFIX" "$PROJECT" <<'PY'
++import fcntl, json, os, pathlib, shutil, sys, tempfile
++link, (verb, dest, suffix, project) = pathlib.Path(sys.argv[1]), sys.argv[2:6]
++link.parent.mkdir(parents=True, exist_ok=True)
++lock = open(f"{link}.lock", "w")
++fcntl.flock(lock, fcntl.LOCK_EX)
++cfg = pathlib.Path(os.path.realpath(link))
++data = {}
++if cfg.exists():
++    try:
++        data = json.loads(cfg.read_text(encoding="utf-8"))
++        if not isinstance(data, dict):
++            raise ValueError("not a JSON object")
++    except (OSError, ValueError) as err:
++        sys.exit(f"!! {link} cannot be read ({err}) - left as it is. Mend it by hand, then run this again.")
+ ws = data.get("workspaces")
+-data["workspaces"] = ws if isinstance(ws, dict) else {}
+-data["workspaces"][dest] = suffix
+-projects = data.get("projects")
+-projects = projects if isinstance(projects, list) else []
+-if project not in projects:
+-    projects.append(project)
+-data["projects"] = projects
+-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+-print(f"  identity suffix: {suffix}   (project opted in)")
++ws = data["workspaces"] = ws if isinstance(ws, dict) else {}
++if verb == "wire":
++    ws[dest] = suffix
++    projects = data.get("projects")
++    projects = data["projects"] = projects if isinstance(projects, list) else []
++    if project not in projects:
++        projects.append(project)
++    said = f"  identity suffix: {suffix}   (project opted in)"
++else:
++    ws.pop(dest, None)
++    said = "   (rolled back this destination's identity suffix)"
++fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
++with os.fdopen(fd, "w", encoding="utf-8") as fh:
++    fh.write(json.dumps(data, indent=2) + "\n")
++if cfg.exists():
++    shutil.copymode(cfg, tmp)
++os.replace(tmp, cfg)
++print(said)
+ PY
++}
++hub_config wire
+ 
+ # 2. derived name — ASK the cli, never re-derive. squad deriving from basename
+ #    while cli.py derives from the git remote is what makes a clone's
+@@ -124,20 +144,7 @@ if [ -n "$EXISTING" ] && [ "$EXISTING" != "$DEST" ]; then
+   # Roll back the only thing we wrote (step 1), so a refusal really does leave
+   # nothing behind. The cloned repo is the SOURCE's doing and is left in place
+   # deliberately — reporting it beats deleting a directory we did not create.
+-  python3 - "$HOME/.mcp-hub/config.json" "$DEST" <<'PYROLL' || true
+-import json, pathlib, sys
+-cfg, dest = pathlib.Path(sys.argv[1]), sys.argv[2]
+-try:
+-    data = json.loads(cfg.read_text(encoding="utf-8"))
+-    ws = data.get("workspaces")
+-    if isinstance(ws, dict) and dest in ws:
+-        ws.pop(dest)
+-        data["workspaces"] = ws
+-        cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+-        print("   (rolled back this destination's identity suffix)")
+-except Exception:
+-    pass
+-PYROLL
++  hub_config unwire || true
+   echo "   left in place: the clone at $DEST — remove it if you don't want it."
+   exit 5
+ fi
+diff --git a/squad/vscode-squad-terminals/extension.js b/squad/vscode-squad-terminals/extension.js
+index 3e86ec2c69737ab52feab22de46014825f9d82ff..1019635b5f3662410731d82a836ea08e3cdbde87 100644
+--- a/squad/vscode-squad-terminals/extension.js
++++ b/squad/vscode-squad-terminals/extension.js
+@@ -2145,11 +2145,11 @@ function activate(context) {
+             del: false,
+           },
+           {
+-            label: "Close down and delete the transported clones",
++            label: "Close down and move the transported clones away",
+             detail:
+-              "Also removes the worktrees + Claude state of agents that were " +
+-              "transported here. Originals, added folders, and any clone with " +
+-              "unpushed work are kept and named.",
++              "Also moves the worktrees + Claude state of agents that were " +
++              "transported here to ~/.mcp-hub/removed. Originals, added folders, " +
++              "and any clone with unpushed work stay where they are, and are named.",
+             del: true,
+           },
+         ],
+@@ -2177,7 +2177,7 @@ function activate(context) {
+       const go = await vscode.window.showWarningMessage(
+         `Tear down ${path.basename(here.fsPath, ".code-workspace")}?`,
+         { modal: true, detail: preview },
+-        mode.del ? "Tear down and delete" : "Tear down"
++        mode.del ? "Tear down and move" : "Tear down"
+       );
+       if (!go) return;
+ 
+diff --git a/src/mcp_hub/api_v1.py b/src/mcp_hub/api_v1.py
+index 36981a575e437da0492ccb80a620c649f43e2589..36928e690b63c71bfc206f79a230e343b6da3b3b 100644
+--- a/src/mcp_hub/api_v1.py
++++ b/src/mcp_hub/api_v1.py
+@@ -38,6 +38,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
+ # create_server, precisely so the http surface stays optional for stdio runs.
+ # The one-way edge means the loan deadline is enforced by the same function on
+ # both surfaces — a second implementation here is a second chance to disagree.
++from mcp_hub import reclaim as reclaiming
+ from mcp_hub.schema import add_column
+ from mcp_hub.server import purge_expired_memberships
+ from mcp_hub.spec_guard import validate_spec
+@@ -1435,11 +1436,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
+                     )
+             # UPSERT, never queue: mashing the button re-states the ask.
+             # Superseded intent is recorded as such rather than deleted, so
+-            # the trail shows what was asked and overtaken.
++            # the trail shows what was asked and overtaken. Whether a lane may
++            # work and what is typed into it are two questions: a prompt does
++            # not answer a hold, so neither replaces the other.
+             db().execute(
+                 "UPDATE api_seat_actions SET status = 'superseded', "
+-                "settled_at = ? WHERE seat = ? AND status = 'pending'",
+-                (_now(), identity),
++                "settled_at = ? WHERE seat = ? AND status = 'pending' "
++                "AND (kind IN ('hold', 'release')) = ?",
++                (_now(), identity, kind in ("hold", "release")),
+             )
+             cur = db().execute(
+                 "INSERT INTO api_seat_actions (seat, kind, args, "
+@@ -1460,9 +1464,18 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
+         if isinstance(got, JSONResponse):
+             return got
+         _expire_stale_actions(identity)
++        # The newest 50, and however far back they are: what still waits to be
++        # carried out, and the hold or release that decides now. Without that
++        # one, 50 later prompts would read as "nothing holds this seat".
+         rows = db().execute(
+-            "SELECT * FROM api_seat_actions WHERE seat = ? ORDER BY id DESC "
+-            "LIMIT 50", (identity,),
++            "SELECT * FROM api_seat_actions WHERE id IN ("
++            "SELECT id FROM (SELECT id FROM api_seat_actions WHERE seat = :s "
++            "ORDER BY id DESC LIMIT 50) "
++            "UNION SELECT id FROM api_seat_actions WHERE seat = :s "
++            "AND status = 'pending' "
++            "UNION SELECT MAX(id) FROM api_seat_actions WHERE seat = :s "
++            "AND status = 'done' AND kind IN ('hold', 'release')"
++            ") ORDER BY id DESC", {"s": identity},
+         ).fetchall()
+         return JSONResponse({"actions": [_action_json(r) for r in rows]})
+ 
+@@ -1490,6 +1503,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
+                 "is a real outcome (a fail-closed edge declining to act), "
+                 "not an error",
+             )
++        if row["kind"] in ("hold", "release") and row["status"] != "pending":
++            # Carrying out a hold IS this report, so one that comes after the
++            # hold was replaced, lapsed or settled would hold (or free) a lane
++            # nobody asks that of any more. Nothing changes and the answer
++            # says what the action is; not an error, which would cost the
++            # edge the rest of its pass over this seat. A late report on typed
++            # keys is still taken: those were sent.
++            return JSONResponse(_action_json(row))
+         observed = body.get("observed")
+         db().execute(
+             "UPDATE api_seat_actions SET status = ?, observed = ?, "
+@@ -2609,7 +2630,19 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
+         # until an edge executes and reports it. Never marked done here — the
+         # hub asserting completion would be the exact self-assertion the
+         # evidence contract forbids.
+-        reclaim = {"harvest": "pending", "verify": "pending", "destroy": "pending"}
++        #
++        # ?force=true = destroy even when the memory was not saved or work is
++        # on no remote. Stored only when asked for: asking again without it
++        # takes it back.
++        done = json.loads(row["reclaim"] or "{}")
++        if (row["desired"] == row["observed_state"] == "reclaimed"
++                and done.get("destroy") == "done"):
++            # Already finished. A second request must not wipe what is known.
++            return JSONResponse({"id": pid, "reclaim": done}, status_code=202)
++        reclaim: dict[str, Any] = {
++            "harvest": "pending", "verify": "pending", "destroy": "pending"}
++        if request.query_params.get("force") == "true":
++            reclaim["forced"] = True
+         db().execute(
+             "UPDATE api_placements SET desired = 'reclaimed', reclaim = ?"
+             " WHERE id = ?",
+@@ -2662,11 +2695,14 @@ def mount_api(mcp: Any, db_path: Path, registry: Any) -> None:
+         # Only the edge's own `reclaimed` verdict flips them, and that verdict
+         # is built from ABSENCE it actually enumerated (edge.observed_report) —
+         # never from `desired`, so this cannot mark itself done by wanting to.
+-        if state == "reclaimed" and row["reclaim"]:
++        # Absence proves the destroy and nothing about the harvest, so that
++        # one is written as the edge reported it, or as not reported.
++        if row["reclaim"] and (state == "reclaimed" or "reclaim" in body):
+             db().execute(
+                 "UPDATE api_placements SET reclaim = ? WHERE id = ?",
+-                (json.dumps({"harvest": "done", "verify": "done",
+-                             "destroy": "done"}), pid),
++                (json.dumps(reclaiming.merged(
++                    json.loads(row["reclaim"]), body.get("reclaim"),
++                    finished=state == "reclaimed")), pid),
+             )
+         db().commit()
+         row = db().execute(
+diff --git a/src/mcp_hub/cli.py b/src/mcp_hub/cli.py
+index b448d96369ee51a552868c08634aa6ba13da91b5..c72e18da0b8644af02e9c0e0b6c4da5503e277f3 100644
+--- a/src/mcp_hub/cli.py
++++ b/src/mcp_hub/cli.py
+@@ -1362,6 +1362,41 @@ def _load_hub_config() -> dict[str, Any]:
+         return {}
+ 
+ 
++def _opt_in(project: str) -> bool:
++    """Add a project to the hub config; False when it is already there.
++
++    A missing file starts empty. One that cannot be read RAISES and is left
++    alone: it also holds every other lane's opt-in and name ending. The new
++    file is swapped in whole, under the lock squad's own writer takes.
++    """
++    import shutil
++    import tempfile
++
++    _HUB_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
++    with open(f"{_HUB_CONFIG_PATH}.lock", "w") as lock:
++        try:
++            import fcntl
++            fcntl.flock(lock, fcntl.LOCK_EX)
++        except ImportError:  # Windows: no squad there, so no second writer
++            pass
++        cfg = pathlib.Path(os.path.realpath(_HUB_CONFIG_PATH))
++        data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
++        if not isinstance(data, dict):
++            raise ValueError("not a JSON object")
++        projects = data.get("projects")
++        projects = projects if isinstance(projects, list) else []
++        if project in projects:
++            return False
++        data["projects"] = [*projects, project]
++        fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
++        with os.fdopen(fd, "w", encoding="utf-8") as fh:
++            fh.write(json.dumps(data, indent=2) + "\n")
++        if cfg.exists():
++            shutil.copymode(cfg, tmp)
++        os.replace(tmp, cfg)
++    return True
++
++
+ def _sanitize_ident(raw: str) -> str:
+     """Canonical agent-name sanitization: lowercase, non [a-z0-9_-] → '-'.
+ 
+@@ -1617,20 +1652,14 @@ def onboard_command(args: argparse.Namespace) -> int:
+         return 1
+     org, repo = parsed
+     project = f"{org}/{repo}"
+-    cfg = _load_hub_config()
+-    projects = cfg.get("projects")
+-    if not isinstance(projects, list):
+-        projects = []
+-    if project in projects:
+-        print(f"already opted in: {project}")
+-    else:
+-        projects.append(project)
+-        cfg["projects"] = projects
+-        _HUB_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+-        _HUB_CONFIG_PATH.write_text(
+-            json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
+-        )
+-        print(f"opted in: {project}  ({_HUB_CONFIG_PATH})")
++    try:
++        added = _opt_in(project)
++    except (OSError, ValueError) as err:
++        print(f"!! {_HUB_CONFIG_PATH} cannot be read or written ({err}) - left "
++              "as it is. Mend it by hand, then run this again.", file=sys.stderr)
++        return 1
++    print(f"opted in: {project}  ({_HUB_CONFIG_PATH})" if added
++          else f"already opted in: {project}")
+     host = _sanitize_ident(platform.node() or "unknown-host")
+     print(f"derived identity: name={_sanitize_ident(f'{repo}-{host}')}  project={project}")
+     marker = pathlib.Path(cwd) / AGENT_MARKER_PATH
+@@ -1802,13 +1831,24 @@ def _merge_memory_index(
+     return merged, len(additions)
+ 
+ 
++async def _hub_answer(
++    session: Any, tool: str, args: dict[str, Any]
++) -> tuple[str, bool]:
++    """(text, whether the tool FAILED). A failed tool answers like any other,
++    with its error as the text, and that text must never pass for a file."""
++    result = await session.call_tool(tool, args)
++    return _extract_text(result), bool(getattr(result, "isError", False))
++
++
+ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int:
+     from mcp import ClientSession
+     from mcp.client.streamable_http import streamablehttp_client
+ 
+     mem_dir = _claude_memory_dir(cwd)
+     if not mem_dir.is_dir():
+-        print(f"!! no memory dir on this machine: {mem_dir}", file=sys.stderr)
++        from mcp_hub.reclaim import NO_MEMORY_DIR
++
++        print(f"!! {NO_MEMORY_DIR}: {mem_dir}", file=sys.stderr)
+         return 1
+     files = sorted(p for p in mem_dir.glob("*.md") if p.is_file())
+     if not files:
+@@ -1821,11 +1861,9 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
+         async with ClientSession(read, write) as session:
+             await session.initialize()
+ 
+-            async def call(tool: str, args: dict[str, Any]) -> str:
+-                return _extract_text(await session.call_tool(tool, args)) or ""
+-
++            lost = 0
+             for p in files:
+-                result = await call("memory_put", {
++                result, _ = await _hub_answer(session, "memory_put", {
+                     "project": project,
+                     "filename": p.name,
+                     "content": p.read_text(encoding="utf-8"),
+@@ -1835,16 +1873,32 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
+                     # No twin is told: there is no new snapshot to pull.
+                     print(f"!! {p.name}: {result}", file=sys.stderr)
+                     return 1
++                # Only the hub's own word for "saved" counts. An error, or a
++                # reason in plain words, is a file that is not on the hub.
++                if not result.startswith("staged "):
++                    lost += 1
++                    print(f"!! {p.name}: {result or 'no answer'}", file=sys.stderr)
++                    continue
+                 print(f"  {p.name}: {result}")
++            if lost:
++                # Exit 1 is what stops a caller from treating this machine's
++                # memory as saved.
++                print(f"!! NOT exported: {lost} of {len(files)} file(s). No "
++                      "clone was told. Run memory-export again.", file=sys.stderr)
++                return 1
+ 
+             # Twin notification — reuse send()'s full wake semantics rather
+             # than duplicating delivery logic hub-side.
+-            twins_text = await call(
+-                "list_twins", {"project": project, "exclude_agent": name}
++            twins_text, failed = await _hub_answer(
++                session, "list_twins", {"project": project, "exclude_agent": name}
+             )
+-            twins = [t for t in twins_text.splitlines() if t.strip()]
+-            for twin in twins:
+-                await call("send", {
++            if failed:
++                print(f"!! the other clones were not told: {twins_text}",
++                      file=sys.stderr)
++                twins_text = ""
++            twins = []
++            for twin in filter(str.strip, twins_text.splitlines()):
++                said, failed = await _hub_answer(session, "send", {
+                     "from_agent": name,
+                     "to": twin,
+                     "message": (
+@@ -1856,6 +1910,10 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
+                     ),
+                     "priority": "normal",
+                 })
++                if failed or _is_refusal(said):
++                    print(f"!! {twin} was not told: {said}", file=sys.stderr)
++                else:
++                    twins.append(twin)
+             print(
+                 f"exported {len(files)} file(s) from {mem_dir}\n"
+                 f"notified {len(twins)} twin(s): {', '.join(twins) or '(none online)'}"
+@@ -1884,11 +1942,9 @@ async def _memory_import(
+         async with ClientSession(read, write) as session:
+             await session.initialize()
+ 
+-            async def call(tool: str, args: dict[str, Any]) -> str:
+-                return _extract_text(await session.call_tool(tool, args)) or ""
+-
+-            listing = await call("memory_list", {"project": project})
+-            if _is_refusal(listing):
++            listing, failed = await _hub_answer(
++                session, "memory_list", {"project": project})
++            if failed or _is_refusal(listing):
+                 print(f"!! {listing}", file=sys.stderr)
+                 return 1
+             entries = [ln.split("\t") for ln in listing.splitlines() if ln.strip()]
+@@ -1896,8 +1952,23 @@ async def _memory_import(
+                 print(f"nothing staged on the hub for {project}")
+                 return 0
+ 
+-            # Nothing is written until every file has been fetched: a
+-            # refusal halfway leaves this machine's memory as it was.
++            async def fetch(fname: str, staged_hash: str | None) -> str | None:
++                """The staged file, or None (and why, on stderr) when what
++                came back is not the file the listing named."""
++                said, failed = await _hub_answer(
++                    session, "memory_get", {"project": project, "filename": fname})
++                if failed or (_is_refusal(said) if staged_hash is None
++                              else _text_digest(said) != staged_hash):
++                    why = said if failed or _is_refusal(said) else (
++                        "the hub's answer is not the file it listed (it may "
++                        "have just been replaced)")
++                    print(f"!! {fname}: {why}\n!! nothing was imported",
++                          file=sys.stderr)
++                    return None
++                return said
++
++            # Nothing is written until every file has been fetched: a failure
++            # halfway leaves this machine's memory as it was.
+             fetched: dict[str, str] = {}
+             imported: list[str] = []
+             skipped: list[str] = []
+@@ -1910,11 +1981,8 @@ async def _memory_import(
+                     skipped.append(f"{fname} (unsafe name)")
+                     continue
+                 if fname == "MEMORY.md":
+-                    staged_index = await call(
+-                        "memory_get", {"project": project, "filename": fname}
+-                    )
+-                    if _is_refused_file(staged_index, staged_hash):
+-                        print(f"!! {staged_index}", file=sys.stderr)
++                    staged_index = await fetch(fname, staged_hash)
++                    if staged_index is None:
+                         return 1
+                     continue  # merged below, never bulk-written
+                 target = mem_dir / fname
+@@ -1932,11 +2000,8 @@ async def _memory_import(
+                 if dry_run:
+                     imported.append(f"{fname} (dry-run)")
+                     continue
+-                content = await call(
+-                    "memory_get", {"project": project, "filename": fname}
+-                )
+-                if _is_refused_file(content, staged_hash):
+-                    print(f"!! {content}", file=sys.stderr)
++                content = await fetch(fname, staged_hash)
++                if content is None:
+                     return 1
+                 fetched[fname] = content
+                 imported.append(fname)
+@@ -1991,12 +2056,6 @@ async def _memory_import(
+     return 0
+ 
+ 
+-def _is_refused_file(content: str, staged_hash: str | None) -> bool:
+-    """The hub answered with a refusal instead of the file. A file whose own
+-    text opens with those words still matches the hash the listing gave."""
+-    return _is_refusal(content) and _text_digest(content) != staged_hash
+-
+-
+ def _text_digest(text: str) -> str:
+     """Truncated sha256 of TEXT content — mirrors the server's memory_list
+     hash. Computed on decoded text (not raw bytes) so CRLF/LF differences
+@@ -2024,10 +2083,10 @@ async def _memory_verify(
+     ) as (read, write, _):
+         async with ClientSession(read, write) as session:
+             await session.initialize()
+-            result = await session.call_tool("memory_list", {"project": project})
+-            listing = _extract_text(result) or ""
++            listing, failed = await _hub_answer(
++                session, "memory_list", {"project": project})
+ 
+-    if _is_refusal(listing):
++    if failed or _is_refusal(listing):
+         print(f"!! {listing}", file=sys.stderr)
+         return 1
+ 
+@@ -3660,6 +3719,7 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
+     created — finish by hand, and the message says how).
+     """
+     from mcp_hub.fleet_tree import _edge_state
++    from mcp_hub.reclaim import IN_VOLUME, QUIET
+ 
+     if not args.target:
+         print("name the placement to move (mcp-hub placements list)",
+@@ -3784,6 +3844,15 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
+         if reclaim.get("destroy") == "done":
+             print("  destroy reported done")
+             break
++        if reclaim.get("reason"):
++            print(f"\n{src} did not destroy {seat}: {reclaim['reason']}\n"
++                  f"NOTHING was created on {dst}. Fix that on {src} and run the "
++                  f"move again, or lose it on purpose:\n"
++                  f"  mcp-hub placements reclaim {args.target} --yes --force\n"
++                  f"  mcp-hub placements list          # confirm destroy done\n"
++                  f"  mcp-hub placements set --seat {seat} --machine {dst} "
++                  f"--substrate {substrate}", file=sys.stderr)
++            return 2
+         if time.time() >= deadline:
+             print(f"\ntimed out after {args.timeout}s waiting for {src} to "
+                   f"finish the reclaim (harvest={reclaim.get('harvest','?')} "
+@@ -3809,18 +3878,20 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
+     print(f"moved {seat}: {src} -> {dst}")
+     print("written to the hub. Nothing has happened on the destination yet — "
+           f"{dst}'s `edge apply` realizes it and reports what it OBSERVED.")
+-    if substrate == "docker" and not no_harvest:
++    if harvest_state == IN_VOLUME:
++        print(f"\n⚠️  the container on {src} was stopped, so its memory was not "
++              f"sent to the hub. It is still in the volume on {src}; {seat} on "
++              f"{dst} starts without it.")
++    elif substrate == "docker" and not no_harvest:
+         print(f"  memory is staged hub-side by PROJECT, so re-attach it there:"
+               f"\n    mcp-hub memory-import      (run on {dst})")
+ 
+-    # B6, named rather than discovered: the edge runs harvest -> verify ->
+-    # destroy unconditionally, so a harvest that failed did NOT stop the
+-    # destroy. Gating that changes reclaim semantics for every caller and is
+-    # deferred to its own decision; until then the risk is stated here.
+-    if harvest_state and harvest_state not in ("done", "pending"):
+-        print(f"\n⚠️  the harvest phase reported '{harvest_state}'. The edge "
+-              f"runs harvest -> verify -> destroy unconditionally, so the "
+-              f"destroy went ahead regardless — check what landed before "
++    # An edge of this version stops at a failed harvest, so this is a forced
++    # reclaim or an older edge.
++    if harvest_state not in (*QUIET, IN_VOLUME):
++        print(f"\n⚠️  the harvest phase reported '{harvest_state}' and the "
++              f"destroy went ahead: it was forced, or {src} runs an older edge, "
++              f"which destroys unconditionally. Check what landed before "
+               f"relying on {seat}'s memory on {dst}.")
+ 
+     # B5: the seat declaration and workspace SHOULD outlive a move — that is
+@@ -3838,6 +3909,7 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
+     DESIRED state to the hub and returns. The named machine's `edge apply`
+     is what makes it true, and `status` reports which of those has happened.
+     """
++    from mcp_hub import reclaim
+     from mcp_hub.operator_api import ApiUnavailable, OperatorApi, api_base
+ 
+     if api is None:
+@@ -3846,6 +3918,10 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
+         args, ("list", "set", "reclaim", "unplace", "move")
+     ):
+         return 1
++    force = getattr(args, "force", False)
++    if force and args.action != "reclaim":
++        print("--force belongs to `reclaim` only", file=sys.stderr)
++        return 1
+ 
+     try:
+         if args.action == "list":
+@@ -3856,13 +3932,27 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
+             if not rows:
+                 print("no placements — nothing is scheduled anywhere")
+                 return 0
+-            pending = 0
++            pending = stuck = 0
+             for p in rows:
+                 obs = (p.get("observed") or {}).get("state") or "—"
+                 status = p.get("status", "")
+                 pending += status == "pending-edge"
+                 print(f"{p['id']:<14} {p['seat']:<30} {p['machine']:<16} "
+                       f"want {p['desired']:<9} saw {obs:<9} {status}")
++                rec = p.get("reclaim") or {}
++                if p["desired"] != "reclaimed":
++                    continue
++                if rec.get("reason") and rec.get("destroy") != "done":
++                    stuck += 1
++                    print(f"  not destroyed: {rec['reason']}")
++                elif (rec.get("destroy") == "done"
++                      and rec.get("harvest", "") not in reclaim.QUIET):
++                    print(f"  memory: {rec['harvest']}"
++                          + (f" ({rec['reason']})" if rec.get("reason") else ""))
++            if stuck:
++                print(f"\n{stuck} reclaim(s) stopped before the destroy. Fix the "
++                      "reason and the next edge pass goes on by itself, or lose "
++                      f"it on purpose: {reclaim.FORCE_HINT}")
+             if pending:
+                 # The single most likely cause, named rather than left to be
+                 # rediscovered: `edge apply` is a one-shot and nothing runs it
+@@ -3890,9 +3980,17 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
+                     seat_name = p.get("seat", "")
+                     machine = p.get("machine", "")
+                     break
+-            api.reclaim_placement(args.target)
+-            print(f"{args.target}: reclaim requested — the machine's next edge "
+-                  "pass harvests memory, verifies, then destroys")
++            if force:
++                api.reclaim_placement(args.target, force=True)
++                print(f"{args.target}: FORCED reclaim requested — the machine's "
++                      "next edge pass destroys it even if its memory cannot be "
++                      "saved or work in it is on no remote")
++            else:
++                api.reclaim_placement(args.target)
++                print(f"{args.target}: reclaim requested — the machine's next edge "
++                      "pass harvests memory, verifies, then destroys. It stops "
++                      "before the destroy if something would be lost; "
++                      "`placements list` says why")
+             _report_leftovers(api, seat_name, machine)
+             return 0
+ 
+@@ -5139,21 +5237,20 @@ def _settings_model(cwd: str) -> dict[str, Any] | None:
+     }
+ 
+ 
+-async def _mute_squad(hub_url: str, name: str, squad: str, muted: bool) -> str:
+-    from mcp import ClientSession
+-    from mcp.client.streamable_http import streamablehttp_client
++class HubSaidNo(RuntimeError):
++    """The hub answered, and did not do it. Its own words are the message."""
+ 
+-    async with streamablehttp_client(
+-            _ephemeral_hub_url(hub_url), timeout=15,
+-            **_with_agent_key(name)) as (read, write, _):
+-        async with ClientSession(read, write) as session:
+-            await session.initialize()
+-            return _extract_text(await session.call_tool(
+-                "mute_squad", {"name": name, "squad": squad, "muted": muted}
+-            )) or ""
+ 
++async def _ask_hub_to(
++    hub_url: str, name: str, tool: str, args: dict[str, Any],
++    yes: tuple[str, ...],
++) -> str:
++    """Have the hub do one thing as `name`; its answer, or HubSaidNo.
+ 
+-async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
++    Only the words the hub uses for "done" count. A refusal, an invalid value
++    and a failed tool all arrive as ordinary text, each worded differently, so
++    looking for a no would miss the next one somebody writes.
++    """
+     from mcp import ClientSession
+     from mcp.client.streamable_http import streamablehttp_client
+ 
+@@ -5162,27 +5259,35 @@ async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
+     ) as (read, write, _):
+         async with ClientSession(read, write) as session:
+             await session.initialize()
+-            return _extract_text(await session.call_tool(
+-                "focus",
+-                {"agent_name": name, "minutes": minutes, "reason": reason},
+-            )) or ""
++            said, failed = await _hub_answer(session, tool, args)
++    # Raised out here: from inside the client it would come out wrapped, with
++    # the wrapper's words in place of the hub's.
++    if failed or not said.startswith(yes):
++        raise HubSaidNo(said or "the hub gave no answer")
++    return said
++
++
++async def _mute_squad(hub_url: str, name: str, squad: str, muted: bool) -> str:
++    return await _ask_hub_to(
++        hub_url, name, "mute_squad",
++        {"name": name, "squad": squad, "muted": muted},
++        yes=(f"Squad '{squad}' ",))
++
++
++async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
++    return await _ask_hub_to(
++        hub_url, name, "focus",
++        {"agent_name": name, "minutes": minutes, "reason": reason},
++        yes=("Focus on ", "Focus off "))
+ 
+ 
+ async def _send_dm(hub_url: str, frm: str, to: str, message: str,
+                    priority: str, in_reply_to: str) -> str:
+-    from mcp import ClientSession
+-    from mcp.client.streamable_http import streamablehttp_client
+-
+-    async with streamablehttp_client(
+-        _ephemeral_hub_url(hub_url), timeout=15, **_with_agent_key(frm)
+-    ) as (read, write, _):
+-        async with ClientSession(read, write) as session:
+-            await session.initialize()
+-            return _extract_text(await session.call_tool(
+-                "send",
+-                {"from_agent": frm, "to": to, "message": message,
+-                 "priority": priority, "in_reply_to": in_reply_to},
+-            )) or ""
++    return await _ask_hub_to(
++        hub_url, frm, "send",
++        {"from_agent": frm, "to": to, "message": message,
++         "priority": priority, "in_reply_to": in_reply_to},
++        yes=("Message sent to ", "Message queued for "))
+ 
+ 
+ def send_command(args: argparse.Namespace) -> int:
+@@ -5216,7 +5321,7 @@ def send_command(args: argparse.Namespace) -> int:
+     except Exception as exc:  # noqa: BLE001
+         print(f"!! send failed: {exc}", file=sys.stderr)
+         return 1
+-    print(reply or f"sent to {args.to}")
++    print(reply)
+     return 0
+ 
+ 
+@@ -5240,7 +5345,7 @@ def focus_command(args: argparse.Namespace) -> int:
+     except Exception as exc:  # noqa: BLE001
+         print(f"!! focus failed: {exc}", file=sys.stderr)
+         return 1
+-    print(reply or f"{name}: focus {'off' if minutes <= 0 else f'{minutes}m'}")
++    print(reply)
+     return 0
+ 
+ 
+@@ -5258,7 +5363,7 @@ def mute_command(args: argparse.Namespace) -> int:
+     except Exception as exc:  # noqa: BLE001
+         print(f"!! mute failed: {exc}", file=sys.stderr)
+         return 1
+-    print(reply or f"{args.agent}: {args.squad} {'muted' if muted else 'unmuted'}")
++    print(reply)
+     _record_mute_in_cache(args.agent, args.squad, muted)
+     return 0
+ 
+@@ -9304,6 +9409,11 @@ def build_parser() -> argparse.ArgumentParser:
+         help="reclaim: skip the confirmation — it DESTROYS the substrate. "
+              "unplace: confirm abandoning a seat last observed RUNNING",
+     )
++    placements.add_argument(
++        "--force", action="store_true",
++        help="reclaim: destroy even when the memory could not be saved or work "
++             "in the container is on no remote. What was lost is recorded",
++    )
+     placements.add_argument("--dry-run", action="store_true",
+                             help="print what would change; write nothing")
+     placements.add_argument(
+diff --git a/src/mcp_hub/edge.py b/src/mcp_hub/edge.py
+index afdd3b23d456f7e1c7c68985a44ff9b86a637c9a..be8942d6cc193139ab9b87c4a469bbbbedeb552b 100644
+--- a/src/mcp_hub/edge.py
++++ b/src/mcp_hub/edge.py
+@@ -35,6 +35,7 @@ import time
+ from pathlib import Path
+ from typing import Any
+ 
++from mcp_hub import reclaim
+ from mcp_hub.spec_guard import (
+     SEAT_STATE_DIR,
+     check_credential_policy,
+@@ -503,13 +504,17 @@ def discover_workspaces(scan_dirs: list[Path]) -> list[dict[str, Any]]:
+ 
+ 
+ def observed_report(
+-    placement: dict[str, Any], enumeration: dict[str, Any]
++    placement: dict[str, Any], enumeration: dict[str, Any],
++    said: dict[str, Any] | None = None,
+ ) -> dict[str, Any]:
+     """Build the observed-state report for one placement from enumeration.
+ 
+     State comes ONLY from what was enumerated — never from the placement's
+     own `desired` field. An empty enumeration is refused: it would make the
+     report an assertion over an empty set.
++
++    `said` is what this pass's reclaim came to (reclaim.reclaim_step). A seat
++    still standing with a reason not to destroy it is `reclaim-stuck`.
+     """
+     if not enumeration:
+         raise ValueError(
+@@ -581,7 +586,16 @@ def observed_report(
+     # `is False` deliberately — an ABSENT key is unknown, not a mismatch.
+     if state == "running" and enumeration.get("image_matches") is False:
+         state = "stale-image"
+-    return {"state": state, "enumeration": enumeration}
++    if not said:
++        return {"state": state, "enumeration": enumeration}
++    said = dict(said)
++    undestroyed = said.pop("undestroyed", "")
++    if undestroyed and state != "reclaimed":
++        said["reason"] = "; ".join(filter(None, [
++            said.get("reason"), f"it could not be removed: {undestroyed}"]))
++    if said.get("reason") and state not in ("reclaimed", "leftover"):
++        state = reclaim.STUCK
++    return {"state": state, "enumeration": enumeration, "reclaim": said}
+ 
+ 
+ def seed_first_launch(folder: str, claude_json: Path | None = None) -> bool:
+@@ -818,6 +832,28 @@ def _prompt_submitted(pane: str, text: str) -> str:
+             "settling — submission unverified")
+ 
+ 
++# Claude's own footer, and the wording of its questions. Mirrors
++# compaction_safe_to_type / classify_text in squad/squad: change both.
++_CHROME = re.compile(r"accept edits on|manual mode on|plan mode on|"
++                     r"bypass permissions on|for agents|ctx \[")
++_QUESTION = re.compile(r"❯ 1\. Yes|Do you want to|Do you trust|Trust this folder|"
++                       r"No, and tell Claude|requires approval|Resume from summary|"
++                       r"[Ee]nter to confirm|[Ee]sc to cancel|[Tt]ab to amend")
++
++
++def _at_input_box(pane: str) -> bool:
++    """Claude's footer is at the bottom of the pane with no question under it.
++
++    Mid-turn counts: claude queues what is typed then. A screen this does not
++    recognise does not count, whatever it is, because Enter would answer it.
++    """
++    lines = [ln for ln in pane.splitlines() if ln.strip()]
++    footer = [i for i, ln in enumerate(lines) if _CHROME.search(ln)]
++    if not footer or footer[-1] < len(lines) - 3:
++        return False
++    return not any(_QUESTION.search(ln) for ln in lines[footer[-1] + 1:])
++
++
+ # How recently a tmux client must have been active for the seat's pane to
+ # count as IN USE — someone at that keyboard. Same default as squad's
+ # SQUAD_IN_USE_SECONDS (600): the edge and squad answer one question, "is
+@@ -963,6 +999,16 @@ def realize_seat_action(
+         sent: dict[str, Any] = {"sent": "Escape"}
+     else:
+         text = str(action.get("args", {}).get("text") or "")
++        if not _at_input_box(before):
++            return {
++                "status": "refused",
++                "observed": {
++                    "why": "the screen is not claude's input box (a question, "
++                           "a shell, or something the edge does not know) — "
++                           "nothing was typed; open the seat and look",
++                },
++                "pane_after": None,
++            }
+         # Two sends, deliberately. `send-keys "<text>" Enter` in one call
+         # makes tmux interpret the literal as a KEY NAME whenever it happens
+         # to match one — a prompt whose text is "Enter" or "C-c" would be
+@@ -975,6 +1021,19 @@ def realize_seat_action(
+             # Settle before Enter — see SEAT_SETTLE_SECONDS. An Enter in the
+             # same instant as the text left it unsubmitted on an idle lane.
+             pause(SEAT_SETTLE_SECONDS)
++            # Looked at again: the Enter is the half that answers a question,
++            # and one can open in the second since the first look.
++            readable, now = _capture_pane(seat, runner)
++            if not (readable and _at_input_box(now)):
++                return {
++                    "status": "failed",
++                    "observed": {
++                        "sent": "text", "chars": len(text),
++                        "why": "Enter was not sent: the screen stopped being "
++                               "claude's input box after the text went in",
++                    },
++                    "pane_after": now if readable else None,
++                }
+             rc, out = runner(_seat_tmux_argv(seat, ["send-keys", "Enter"]))
+         sent = {"sent": "text+Enter", "chars": len(text)}
+ 
+@@ -1084,6 +1143,108 @@ def write_held_mirror(held: dict[str, dict[str, Any]],
+         return False
+ 
+ 
++def _holds_last_seen(now: float) -> dict[str, dict[str, Any]]:
++    """The holds the last pass left on disk that have not run out.
++
++    Only for a seat whose read FAILED this pass. Anything unreadable is no
++    hold: the mirror fails open, like everything that reads it.
++    """
++    try:
++        rows = json.loads(held_lanes_path().read_text(encoding="utf-8"))["held"]
++        items = list(rows.items())
++    except (OSError, ValueError, KeyError, TypeError, AttributeError):
++        return {}
++    live: dict[str, dict[str, Any]] = {}
++    for seat, row in items:
++        try:
++            if float(row["until"]) > now:
++                live[seat] = row
++        except (KeyError, TypeError, ValueError):
++            continue
++    return live
++
++
++# A waiting action expires on the hub after two minutes; a note is kept well
++# past that, and then dropped so the file cannot grow.
++_TYPED_KEEP_SECONDS = 900.0
++
++
++def typed_notes_path() -> Path:
++    """Where the edge notes which seat actions it has already carried out."""
++    return held_lanes_path().with_name("seat-typed.json")
++
++
++def _typed_notes(now: float) -> dict[str, dict[str, Any]]:
++    """`<seat>/<action id>` to {"at", "report"}, for actions the hub has not
++    confirmed. `report` is null while the keys are being sent."""
++    try:
++        rows = json.loads(typed_notes_path().read_text(encoding="utf-8"))
++        return {k: v for k, v in rows.items()
++                if now - float(v["at"]) < _TYPED_KEEP_SECONDS}
++    except (OSError, ValueError, KeyError, TypeError, AttributeError):
++        return {}
++
++
++def _write_typed_notes(notes: dict[str, dict[str, Any]]) -> bool:
++    target = typed_notes_path()
++    try:
++        target.parent.mkdir(parents=True, exist_ok=True)
++        tmp = target.with_suffix(".tmp")
++        tmp.write_text(json.dumps(notes), encoding="utf-8")
++        tmp.replace(target)
++        return True
++    except OSError:
++        return False
++
++
++def _realize_once(seat_id: str, action: dict[str, Any], seat: dict[str, Any],
++                  runner: Any) -> dict[str, Any]:
++    """`realize_seat_action`, with the keys sent at most once per action.
++
++    The hub hands an action out until it has the report. A report that got
++    lost would have the same words typed again on the next pass, so what was
++    done is noted here first and only the report is repeated.
++    """
++    if action.get("kind") not in _SEAT_KEYSTROKE_VERBS:
++        return realize_seat_action(action, seat, runner)
++    key = f"{seat_id}/{action['id']}"
++    notes = _typed_notes(time.time())
++    if key in notes:
++        return notes[key].get("report") or {
++            "status": "failed",
++            "observed": {"why": "the edge was stopped while it was typing this; "
++                                "it may have been typed, wholly or in part, and "
++                                "is not typed again. Open the seat and look"},
++            "pane_after": None,
++        }
++    notes[key] = {"at": time.time(), "report": None}
++    if not _write_typed_notes(notes):
++        return {
++            "status": "refused",
++            "observed": {"why": f"nothing was typed: {typed_notes_path()} could "
++                                f"not be written, and without that note a lost "
++                                f"report would type this twice"},
++            "pane_after": None,
++        }
++    report = realize_seat_action(action, seat, runner)
++    # Neither the screen nor the words are kept on disk.
++    notes[key]["report"] = {
++        "status": report["status"],
++        "observed": {k: v for k, v in (report.get("observed") or {}).items()
++                     if k in ("sent", "chars", "why", "client_tty")},
++        "pane_after": None,
++    }
++    _write_typed_notes(notes)
++    return report
++
++
++def _forget_typed(seat_id: str, action_id: Any) -> None:
++    """The hub has the report, so the note has done its work."""
++    notes = _typed_notes(time.time())
++    if notes.pop(f"{seat_id}/{action_id}", None) is not None:
++        _write_typed_notes(notes)
++
++
+ def seat_control_pass(
+     api: Any, placements: list[dict[str, Any]], runner: Any,
+     machine: str = "",
+@@ -1109,12 +1270,16 @@ def seat_control_pass(
+     realized: list[dict[str, Any]] = []
+     streamed = 0
+     errors: list[str] = []
+-    # Rebuilt from scratch every pass, never merged into what is already on
+-    # disk: a hold that has been released or has expired must DISAPPEAR from
+-    # the mirror. Accumulating would make release the one operation the file
+-    # cannot express, and a hold nothing can lift is the failure this verb's
+-    # mandatory expiry exists to prevent.
++    # Rebuilt from what the hub ANSWERS every pass: a hold that has been
++    # released or has expired must DISAPPEAR from the mirror. Accumulating
++    # would make release the one operation the file cannot express, and a hold
++    # nothing can lift is the failure this verb's mandatory expiry exists to
++    # prevent. A read that FAILED is not an answer: that seat keeps the hold
++    # last seen, up to the hold's own expiry, or one hub error would read as
++    # every lane released and squad would start them.
+     held: dict[str, dict[str, Any]] = {}
++    last_seen = _holds_last_seen(time.time())
++    answered: set[str] = set()
+ 
+     def _drive(seat_id: str, seat: dict[str, Any]) -> None:
+         nonlocal streamed
+@@ -1123,8 +1288,9 @@ def seat_control_pass(
+             for action in actions:
+                 if action.get("status") != "pending":
+                     continue
+-                report = realize_seat_action(action, seat, runner)
++                report = _realize_once(seat_id, action, seat, runner)
+                 api.report_seat_action(seat_id, action["id"], report)
++                _forget_typed(seat_id, action["id"])
+                 realized.append({"seat": seat_id, "id": action["id"],
+                                  "kind": action.get("kind"),
+                                  "status": report["status"]})
+@@ -1133,9 +1299,12 @@ def seat_control_pass(
+             # rather than one interval late — one interval is one heal cycle,
+             # which is exactly long enough for the sweep to undo it.
+             state = _hold_state(api.pull_seat_actions(seat_id), time.time())
++            answered.add(seat_id)
+             if state:
+                 held[seat_id] = state
+         except Exception as exc:  # noqa: BLE001 — one seat must not stop the rest
++            if seat_id in last_seen:
++                held[seat_id] = last_seen[seat_id]
+             errors.append(f"{seat_id}: actions: {exc}")
+ 
+         try:
+@@ -1181,6 +1350,10 @@ def seat_control_pass(
+         except Exception as exc:  # noqa: BLE001 — discovery must not stop placements
+             errors.append(f"lane discovery: {exc}")
+             lane_rows = []
++            # Which lanes there are is unknown, so none of them was released.
++            for seat_id, row in last_seen.items():
++                if seat_id not in answered:
++                    held[seat_id] = row
+         for srow in lane_rows:
+             spec = srow.get("spec") or {}
+             if spec.get("substrate") != "lane":
+@@ -1276,12 +1449,27 @@ class SquadExecutor:
+             cmd = ["squad", "rm", seat]
+         else:
+             return {**base, "skipped": True, "reason": f"unknown op '{op}'"}
+-        if op == "harvest" and seat_spec.get("folder"):
+-            rc, out = self._run(cmd, cwd=seat_spec["folder"])
++        if op == "harvest":
++            folder = seat_spec.get("folder") or next(
++                (r["worktree"] for r in local_roster() if r["agent"] == seat), "")
++            if not folder:
++                # The command reads the seat's identity from its folder. Run
++                # anywhere else it saves some other project's memory.
++                rc, out = 1, "neither the hub nor this machine's roster names its folder"
++            else:
++                rc, out = self._run(cmd, cwd=folder)
++            return {**base, "rc": rc, "output": out[-400:],
++                    "harvest": reclaim.harvest_word(rc, out)}
+         else:
+             rc, out = self._run(cmd)
+         return {**base, "rc": rc, "output": out[-400:]}
+ 
++    def unsaved_work(self, seat: str, seat_spec: dict[str, Any], running: bool,
++                     record: dict[str, Any]) -> dict[str, str]:
++        """Nothing to look for: `squad rm` takes the seat off the roster and
++        leaves its folder where it is."""
++        return {}
++
+ 
+ class DockerExecutor:
+     """Realize a placement as a container, via an injected runner.
+@@ -1602,6 +1790,12 @@ class DockerExecutor:
+             argv += list(cmd) if isinstance(cmd, list) else [str(cmd)]
+         return argv
+ 
++    def unsaved_work(self, seat: str, seat_spec: dict[str, Any], running: bool,
++                     record: dict[str, Any]) -> dict[str, str]:
++        return reclaim.unsaved_work(
++            self._run, seat, (seat_spec or {}).get("spec") or {}, running,
++            record, SEAT_WORK_DIR)
++
+     def execute(self, action: dict[str, Any],
+                 seat_spec: dict[str, Any]) -> dict[str, Any]:
+         op = action["op"]
+@@ -1618,8 +1812,15 @@ class DockerExecutor:
+             # nothing to harvest and saying so beats running a no-op that
+             # LOOKS like it preserved something.
+             if not spec.get("memory_volume"):
+-                return {**base, "skipped": True,
++                return {**base, "skipped": True, "harvest": reclaim.NOTHING,
+                         "reason": "no memory_volume in spec — nothing to harvest"}
++            if action.get("running") is False:
++                # `docker exec` needs a running container, and a finished
++                # headless seat is a stopped one. Its memory is on the volume,
++                # which `docker rm` leaves on this machine.
++                return {**base, "skipped": True, "harvest": reclaim.IN_VOLUME,
++                        "reason": "the container is stopped; its memory stays "
++                                  "in its volume on this machine"}
+             agents = spec.get("agents") or []
+             if agents:
+                 # A POD harvests ONCE PER AGENT. `memory-export` resolves
+@@ -1628,27 +1829,42 @@ class DockerExecutor:
+                 # mechanism the 1:1 seat gets for free from the image's
+                 # WORKDIR, made explicit because there are now N of them.
+                 results = []
+-                for a in agents:
+-                    ident = str((a or {}).get("identity") or "")
+-                    if not ident:
+-                        continue
++                # Those that failed last time go first, and the first failure
++                # ends it: an export tells the seat's clones, and a stuck pod
++                # is tried on every pass. A forced one tries them all.
++                idents = [str((a or {}).get("identity") or "") for a in agents]
++                last_time = action.get("first") or []
++                idents.sort(key=lambda i: i not in last_time)
++                for ident in filter(None, idents):
+                     rc, out = self._run([
+                         "docker", "exec", "-w", f"{SEAT_WORK_DIR}/{ident}",
+                         seat, "mcp-hub", "memory-export",
+                     ])
+-                    results.append({"identity": ident, "rc": rc,
++                    word = reclaim.harvest_word(rc, out)
++                    if word == reclaim.NOTHING:
++                        rc = 0
++                    results.append({"identity": ident, "rc": rc, "harvest": word,
+                                     "output": out[-200:]})
++                    if rc and not action.get("forced"):
++                        break
+                 # The WORST rc wins. A pod where one agent's export failed has
+                 # NOT been harvested, and reporting 0 because the others
+                 # succeeded would let reclaim destroy the container on the
+                 # strength of a partial save — which is the whole failure this
+                 # step exists to prevent.
++                words = {r["harvest"] for r in results}
+                 return {**base, "rc": max((r["rc"] for r in results), default=0),
+                         "agents": results,
++                        "harvest": next((w for w in (reclaim.FAILED, reclaim.SAVED)
++                                         if w in words), reclaim.NOTHING),
+                         "output": "; ".join(
+-                            f"{r['identity']}: rc={r['rc']}" for r in results
++                            f"{r['identity']}: rc={r['rc']}"
++                            + (f" {r['output'].strip()}" if r["rc"] else "")
++                            for r in results
+                         ) or "no identities in manifest"}
+-            cmd = ["docker", "exec", seat, "mcp-hub", "memory-export"]
++            rc, out = self._run(["docker", "exec", seat, "mcp-hub", "memory-export"])
++            return {**base, "rc": rc, "output": out[-400:],
++                    "harvest": reclaim.harvest_word(rc, out)}
+         elif op == "materialize":
+             if not spec.get("image"):
+                 # Refuse rather than guess: a wrong image would start the
+@@ -2092,7 +2308,8 @@ def edge_apply(
+             }
+         return state
+ 
+-    actions = plan(placements, enumerate_now())
++    before = enumerate_now()
++    actions = plan(placements, before)
+     # Injectable seeder: production seeds the real ~/.claude.json; tests
+     # inject a recorder. A side-effecting default reachable from tests wrote
+     # a bogus entry into a REAL claude.json once (2026-07-29) — hence
+@@ -2113,13 +2330,22 @@ def edge_apply(
+     executors = {"worktree": SquadExecutor(runner), "docker": DockerExecutor(runner)}
+     specs = {p["seat"]: (p.get("seat_spec") or {}) for p in placements}
+     results = []
++    records = {p["seat"]: (p.get("reclaim") or {}) for p in placements
++               if p.get("desired") == "reclaimed"}
++    said: dict[str, dict[str, Any]] = {}
+     for a in actions:
+         ex = executors.get(a.get("substrate", "worktree"))
+         if ex is None:
+             results.append({"op": a["op"], "seat": a["seat"], "skipped": True,
+                             "reason": f"no executor for '{a.get('substrate')}'"})
+             continue
+-        results.append(ex.execute(a, specs.get(a["seat"], {})))
++        seat = a["seat"]
++        if seat in records:
++            results.append(reclaim.reclaim_step(
++                ex, a, specs.get(seat, {}), records[seat],
++                said.setdefault(seat, {}), before[seat]["running"]))
++            continue
++        results.append(ex.execute(a, specs.get(seat, {})))
+ 
+     local = enumerate_now()
+     # Resolve each DISTINCT spec image once — a squad of ten seats off one
+@@ -2190,7 +2416,7 @@ def edge_apply(
+                     sock for sock, names in sweep.items()
+                     if p["seat"] in names
+                 )
+-        api.push_observed(p["id"], observed_report(p, enumeration))
++        api.push_observed(p["id"], observed_report(p, enumeration, said.get(p["seat"])))
+         reported += 1
+ 
+     # Seat control (cards #144/#152) rides the same pass — but AFTER the
+diff --git a/src/mcp_hub/operator_api.py b/src/mcp_hub/operator_api.py
+index 2051d9c93be60f72280a57f214a15e554f8c3365..05729c64d68e5e4e601a489aa1c8d1209ca26dbb 100644
+--- a/src/mcp_hub/operator_api.py
++++ b/src/mcp_hub/operator_api.py
+@@ -240,10 +240,12 @@ class OperatorApi:
+             "PATCH", f"/api/v1/placements/{pid}", json={"desired": desired}
+         ).json()
+ 
+-    def reclaim_placement(self, pid: str) -> dict[str, Any]:
++    def reclaim_placement(self, pid: str, force: bool = False) -> dict[str, Any]:
+         """Ask for harvest-then-destroy. 202, not 200: the hub has recorded
+-        the intent, and the machine's edge does the work on its next pass."""
+-        return self._request("DELETE", f"/api/v1/placements/{pid}").json()
++        the intent, and the machine's edge does the work on its next pass.
++        `force` destroys even when something would be lost."""
++        ask = "?force=true" if force else ""
++        return self._request("DELETE", f"/api/v1/placements/{pid}{ask}").json()
+ 
+     def unplace_placement(self, pid: str) -> dict[str, Any]:
+         """Forget the row; ask the edge for nothing. The substrate is left
+diff --git a/src/mcp_hub/reclaim.py b/src/mcp_hub/reclaim.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0149afe7ebf4c3c8b92088ebbc0964690bb08db4
+--- /dev/null
++++ b/src/mcp_hub/reclaim.py
+@@ -0,0 +1,237 @@
++"""What a seat would lose if it were destroyed now, and what a reclaim says of it.
++
++`docker rm -f` takes the container's own files and leaves its volumes. A seat's
++memory is on a volume. Its clones usually are not, so a commit that is on no
++remote goes with the container. `unsaved_work` looks before the edge destroys.
++
++Work means git: changed files, stashes, commits on no remote. A loose file
++outside any repo is not reported (docs/seat-image.md: what is pushed is what
++is real).
++"""
++from __future__ import annotations
++
++import os
++import secrets
++import shutil
++import tempfile
++from pathlib import Path
++from typing import Any
++
++# What `placements list` and the board show as the harvest's result.
++SAVED = "done"
++FAILED = "failed"
++NOTHING = "nothing to save"
++IN_VOLUME = "kept in its volume"
++NOT_RUN = "not run"
++NOT_REPORTED = "not reported"
++FORCED = "failed, forced"
++# The ones that mean no memory was lost and no one has anything to do.
++QUIET = (SAVED, NOTHING, "pending", "")
++
++STUCK = "reclaim-stuck"
++FORCE_HINT = "mcp-hub placements reclaim <id> --yes --force"
++
++# `memory-export` exits 1 with this line when the seat never saved a memory.
++NO_MEMORY_DIR = "no memory dir on this machine"
++
++# The files a seat is started with are not its work: its hub settings, and the
++# brief and inputs it was given. A repo's own, committed `inputs/` still counts.
++#
++# Runs inside a container, never on the machine: a repo's own config can name
++# programs for git to run. The last line it prints is the proof it got to the
++# end: the token itself, or the content of the file that holds it.
++WORK_CHECK = r"""
++export GIT_OPTIONAL_LOCKS=0
++work=$1; proof=$2; shift 2
++command -v git >/dev/null || { echo "this image has no git"; exit 3; }
++if [ -d "$work" ]; then
++  repos=$(find "$work" "$@" -name .git -prune -print 2>/dev/null) ||
++    echo "part of the work folder could not be read"
++  printf '%s\n' "$repos" | while IFS= read -r g; do
++    [ -n "$g" ] || continue
++    d=${g%/.git}; n=${d#"$work"}; n=${n#/}; n=${n:-the work folder}
++    q() { git -c safe.directory='*' -C "$d" "$@" 2>/dev/null; }
++    head=; q rev-parse -q --verify HEAD >/dev/null && head=HEAD
++    files=$(q status --porcelain --untracked-files=all -- . \
++      ':(exclude,top).mcp.json' ':(exclude,top).claude/hub-agent.json') &&
++    stashes=$(q stash list) &&
++    commits=$(q rev-list --count $head --branches --not --remotes) ||
++      { echo "$n: git could not read it"; continue; }
++    files=$(printf '%s\n' "$files" | grep -c -v -e '^$' -e '^?? inputs/' -e '^?? BRIEF\.md$')
++    stashes=$(printf '%s' "$stashes" | grep -c .)
++    [ "$files$stashes$commits" = 000 ] ||
++      echo "$n: $files file(s) not committed, $stashes stash(es), $commits commit(s) on no remote"
++  done
++fi
++if [ -f "$proof" ]; then cat "$proof"; else echo "$proof"; fi
++"""
++
++
++def plain_line(text: Any, cap: int = 400) -> str:
++    """One printable line, its END kept. This text comes out of a container
++    and is printed on the operator's terminal."""
++    flat = "".join(c if c.isprintable() else " " for c in str(text))
++    return " ".join(flat.split())[-cap:]
++
++
++def harvest_word(rc: int, output: str) -> str:
++    if rc == 0:
++        return SAVED
++    return NOTHING if NO_MEMORY_DIR in output else FAILED
++
++
++def _mounted(spec: dict[str, Any], workdir: str) -> list[str]:
++    """Folders in the container that are mounts, so `docker rm` leaves them."""
++    out = []
++    if spec.get("repo_mount"):
++        out.append(str(spec["repo_mount"].get("dest") or workdir))
++    for extra in spec.get("extra_repo_mounts") or []:
++        out.append(str((extra or {}).get("dest") or ""))
++    for v in spec.get("volumes") or []:
++        parts = str(v).split(":")
++        if len(parts) > 1:
++            out.append(parts[1])
++    return [d.rstrip("/") for d in out if d.strip("/")]
++
++
++def _drop(tree: Path) -> None:
++    """Remove a copied tree, read-only folders included. Links are not followed."""
++    for root, dirs, _ in os.walk(tree):
++        for d in dirs:
++            p = os.path.join(root, d)
++            if not os.path.islink(p):
++                os.chmod(p, 0o700)
++    shutil.rmtree(tree, ignore_errors=True)
++
++
++def unsaved_work(run: Any, seat: str, spec: dict[str, Any], running: bool,
++                 before: dict[str, Any], workdir: str) -> dict[str, str]:
++    """{} when nothing would be lost, else {"reason": …}.
++
++    A check that did not reach its end is a reason too. `looked` names the
++    stopped container that was read: while it has not run again the answer
++    stands, and its folder is not copied a second time.
++    """
++    env = spec.get("env") or {}
++    if not (spec.get("memory_volume") or spec.get("agents") or env.get("SEAT_REPO")):
++        return {}
++    mounts = _mounted(spec, workdir)
++    if any(workdir == m or workdir.startswith(m + "/") for m in mounts):
++        return {}
++    skips = [a for m in mounts for a in ("-path", m, "-prune", "-o")]
++    token = secrets.token_hex(8)
++
++    def failed(out: str) -> dict[str, str]:
++        return {"reason": "could not check for unsaved work: "
++                          + (plain_line(out, 300) or "no answer")}
++
++    if running:
++        rc, out = run(["docker", "exec", seat, "sh", "-c", WORK_CHECK, "sh",
++                       workdir, token, *skips])
++        found = _findings(rc, out, token)
++        return failed(out) if found is None else found
++
++    rc, out = run(["docker", "inspect", "--format",
++                   "{{.Id}} {{.State.FinishedAt}} {{.Image}}", seat])
++    if rc != 0 or len(out.split()) < 3:
++        return failed(out)
++    cid, finished, image = out.split()[:3]
++    looked = f"{cid} {finished}"
++    if before.get("looked") == looked and before.get("reason"):
++        return {"looked": looked, "reason": before["reason"]}
++    tmp = Path(tempfile.mkdtemp(prefix="mcp-hub-reclaim-"))
++    try:
++        copy, proof = tmp / "work", tmp / "proof"
++        rc, out = run(["docker", "cp", f"{seat}:{workdir}", str(copy)])
++        if rc != 0:
++            return {} if "could not find the file" in out.lower() else failed(out)
++        proof.write_text(token + "\n")
++        # A missing host path is mounted as an empty folder, which would read
++        # as "no repos here". The token is in a file for that reason.
++        rc, out = run([
++            "docker", "run", "--rm", "--network", "none", "--read-only",
++            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
++            "--user", f"{os.getuid()}:{os.getgid()}",
++            "-v", f"{copy}:{workdir}:ro", "-v", f"{proof}:/mcp-hub-proof:ro",
++            "--entrypoint", "sh", image, "-c", WORK_CHECK, "sh",
++            workdir, "/mcp-hub-proof", *skips])
++        found = _findings(rc, out, token)
++        if found is None:
++            return failed(out)
++        # An unread part may be readable next time, so only a full answer is kept.
++        return {**found, "looked": looked} if found and "could not" not in \
++            found["reason"] else found
++    finally:
++        _drop(tmp)
++
++
++def _findings(rc: int, out: str, token: str) -> dict[str, str] | None:
++    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
++    if rc != 0 or token not in lines:
++        return None
++    found = lines[:lines.index(token)]
++    return {"reason": plain_line("unsaved work: " + "; ".join(found))} if found else {}
++
++
++def reclaim_step(ex: Any, action: dict[str, Any], seat_spec: dict[str, Any],
++                 record: dict[str, Any], said: dict[str, Any],
++                 running: bool) -> dict[str, Any]:
++    """One harvest or destroy of a reclaim. `said` collects what is reported.
++
++    Destroy runs only when nothing would be lost, or when the operator forced
++    it; either way `said["reason"]` keeps what was found.
++    """
++    forced = record.get("forced") is True
++    skipped = {"op": action["op"], "seat": action["seat"], "skipped": True}
++    if action["op"] == "harvest":
++        said.update(ex.unsaved_work(action["seat"], seat_spec, running, record))
++        if said.get("reason") and not forced:
++            # Not exported either. An export tells every clone, and this seat
++            # is looked at again on every pass.
++            said["harvest"] = NOT_RUN
++            return {**skipped, "reason": said["reason"]}
++        res = ex.execute({**action, "running": running, "forced": forced,
++                          "first": record.get("failed") or []}, seat_spec)
++        said["harvest"] = res.get("harvest", FAILED)
++        if said["harvest"] == FAILED:
++            said["harvest"] = FORCED if forced else FAILED
++            why = "the memory was not saved: " + plain_line(res.get("output", ""), 300)
++            said["reason"] = "; ".join(filter(None, [said.get("reason"), why]))
++            bad = [a["identity"] for a in res.get("agents", []) if a["rc"]]
++            if bad:
++                said["failed"] = bad
++        return res
++    if action["op"] == "destroy":
++        if said.get("reason") and not forced:
++            return {**skipped, "reason": said["reason"]}
++        res = ex.execute(action, seat_spec)
++        if res.get("rc"):
++            said["undestroyed"] = plain_line(res.get("output", ""), 300)
++        return res
++    return ex.execute(action, seat_spec)
++
++
++def merged(stored: dict[str, Any], reported: Any, finished: bool) -> dict[str, Any]:
++    """The hub's record after one report. The hub adds no result of its own:
++    a harvest nobody reported is "not reported", never "done"."""
++    new = reported if isinstance(reported, dict) else None
++    old = stored if new is None else {}
++    out: dict[str, Any] = {
++        "harvest": plain_line((new or {}).get("harvest") or stored.get("harvest")
++                              or "pending", 40),
++        "verify": "done" if finished else "pending",
++        "destroy": "done" if finished else "pending",
++    }
++    if finished and out["harvest"] == "pending":
++        out["harvest"] = NOT_REPORTED
++    if stored.get("forced") is True:      # the operator's word, never the edge's
++        out["forced"] = True
++    src = new if new is not None else old
++    if src.get("reason"):
++        out["reason"] = plain_line(src["reason"])
++    if not finished:
++        if src.get("looked"):
++            out["looked"] = plain_line(src["looked"], 200)
++        if isinstance(src.get("failed"), list):
++            out["failed"] = [plain_line(i, 100) for i in src["failed"][:50]]
++    return out
+diff --git a/src/mcp_hub/server.py b/src/mcp_hub/server.py
+index 0179307666a615bf201b37ca165514fa3375074e..3bc625144a9e02935613d9fb9b5fad34f9668a00 100644
+--- a/src/mcp_hub/server.py
++++ b/src/mcp_hub/server.py
+@@ -3587,6 +3587,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         owner_refusal = _owner_refusal(ctx, name, "update_bio")
+         if owner_refusal:
+             return owner_refusal
++        _grade, attr_err = _attribution(ctx, name)
++        if attr_err:
++            return attr_err
+         conn = _get_db(db_path)
+         row = conn.execute("SELECT 1 FROM agents WHERE name = ?", (name,)).fetchone()
+         if not row:
+@@ -6751,6 +6754,9 @@ def create_server(db_path: Path = DB_PATH, host: str = "0.0.0.0", port: int = 80
+         owner_refusal = _owner_refusal(ctx, agent_name, "focus")
+         if owner_refusal:
+             return owner_refusal
++        _grade, attr_err = _attribution(ctx, agent_name)
++        if attr_err:
++            return attr_err
+         conn = _get_db(db_path)
+         if not conn.execute(
+             "SELECT 1 FROM agents WHERE name = ?", (agent_name,)
+diff --git a/src/mcp_hub/settings_app.py b/src/mcp_hub/settings_app.py
+index 2084c910be713c42617f3b9426a09416887e877e..66fed62c9e967959690301f4a2ef2614d1c19e4e 100644
+--- a/src/mcp_hub/settings_app.py
++++ b/src/mcp_hub/settings_app.py
+@@ -790,6 +790,8 @@ class SettingsApp(App):
+         # the field, which is not the same claim as reporting it absent.
+         if enum.get("exists") is False or obs.get("state") == "reclaimed":
+             return "reclaimed · gone", pal["warning"]
++        if obs.get("state") == "reclaim-stuck":
++            return "RECLAIM STUCK", pal["error"]
+         if enum.get("image_matches") is False:
+             return "stale image", pal["warning"]
+         if status == "diverged":
+@@ -813,6 +815,9 @@ class SettingsApp(App):
+         if enum.get("exists") is False or obs.get("state") == "reclaimed":
+             return ("the edge enumerated this machine and did not find the "
+                     "container — it was reclaimed")
++        if obs.get("state") == "reclaim-stuck":
++            return ("not destroyed, because something would be lost — "
++                    + str((pl.get("reclaim") or {}).get("reason") or "no reason given"))
+         if enum.get("image_matches") is False:
+             return ("running, but from an older image than the placement asks "
+                     "for — containers are created once, so a rebuild never "
+@@ -1939,6 +1944,11 @@ class SettingsApp(App):
+                 f"{pl.get('machine', 'that machine')}; check its "
+                 "mcp-hub-edge.timer before suspecting the hub.",
+                 classes="note"))
++        elif obs == "reclaim-stuck":
++            out.append(Static(
++                "STUCK — not destroyed, because something would be lost: "
++                + escape(str((pl.get("reclaim") or {}).get("reason") or "")),
++                classes="note"))
+         elif status == "diverged":
+             out.append(Static(
+                 "DIVERGED — the edge reported a state that is not what was "

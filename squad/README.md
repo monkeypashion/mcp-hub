@@ -25,7 +25,7 @@ squad cmd [agent] "carry on"
 squad restart [agent]
 squad rm [agent]            # inverse of add: kills session, unenrolls, opts the repo out, retires its daemon
 squad heal                  # nudge UP-but-offline agents to re-register (post hub-redeploy recovery)
-squad down                  # stop the whole squad (kills the tmux server + keep-alive daemons)
+squad down                  # stop every lane and keep it stopped (tmux server, keep-alive daemons, placements); `squad up` undoes it
 ```
 
 **`[agent]` defaults to your current directory.** Any verb that targets one agent

@@ -40,7 +40,8 @@
     {
       "path": "tests/test_api_v1.py",
       "blob": "f9b38e2a4e971660c4c79d7929162db4cc91dfad",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     },
     {
       "path": "tests/test_attribution_render.py",
@@ -160,7 +161,8 @@
     {
       "path": "tests/test_cockpit.py",
       "blob": "1932c512410ace7737e7bfdb6bce1b71fe646772",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     },
     {
       "path": "tests/test_cockpit_autoattach.py",
@@ -541,7 +543,8 @@
     {
       "path": "tests/test_seat_control_edge.py",
       "blob": "eff5446857cb6ddf3c33dee429abcf32ac9774cf",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     },
     {
       "path": "tests/test_seat_control_plane.py",
@@ -684,7 +687,8 @@
     {
       "path": "tests/test_squad_teardown.py",
       "blob": "0c1dd36ef033a99ff7c121d19162bb10bc532048",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     },
     {
       "path": "tests/test_squad_transport_dest.py",
@@ -833,7 +837,8 @@
     {
       "path": "tests/test_workspace_view.py",
       "blob": "1240cb67ef955604a4b1ed0759c1ed6ee9c8ff06",
-      "verdict": "same"
+      "verdict": "passes",
+      "run": "40059154228"
     }
   ]
 }

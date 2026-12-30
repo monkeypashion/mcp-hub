@@ -1107,7 +1107,8 @@ def test_a_reported_reclaim_stops_saying_pending(client):
                 headers=H)
     after = client.get("/api/v1/placements", headers=H).json()
     mine = [p for p in after["placements"] if p["id"] == pid][0]
-    assert mine["reclaim"] == {"harvest": "done", "verify": "done",
+    # This report says nothing of the harvest, so neither does the hub.
+    assert mine["reclaim"] == {"harvest": "not reported", "verify": "done",
                                "destroy": "done"}
 
 

@@ -1362,6 +1362,41 @@ def _load_hub_config() -> dict[str, Any]:
         return {}
 
 
+def _opt_in(project: str) -> bool:
+    """Add a project to the hub config; False when it is already there.
+
+    A missing file starts empty. One that cannot be read RAISES and is left
+    alone: it also holds every other lane's opt-in and name ending. The new
+    file is swapped in whole, under the lock squad's own writer takes.
+    """
+    import shutil
+    import tempfile
+
+    _HUB_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{_HUB_CONFIG_PATH}.lock", "w") as lock:
+        try:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except ImportError:  # Windows: no squad there, so no second writer
+            pass
+        cfg = pathlib.Path(os.path.realpath(_HUB_CONFIG_PATH))
+        data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        projects = data.get("projects")
+        projects = projects if isinstance(projects, list) else []
+        if project in projects:
+            return False
+        data["projects"] = [*projects, project]
+        fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        if cfg.exists():
+            shutil.copymode(cfg, tmp)
+        os.replace(tmp, cfg)
+    return True
+
+
 def _sanitize_ident(raw: str) -> str:
     """Canonical agent-name sanitization: lowercase, non [a-z0-9_-] → '-'.
 
@@ -1617,20 +1652,14 @@ def onboard_command(args: argparse.Namespace) -> int:
         return 1
     org, repo = parsed
     project = f"{org}/{repo}"
-    cfg = _load_hub_config()
-    projects = cfg.get("projects")
-    if not isinstance(projects, list):
-        projects = []
-    if project in projects:
-        print(f"already opted in: {project}")
-    else:
-        projects.append(project)
-        cfg["projects"] = projects
-        _HUB_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _HUB_CONFIG_PATH.write_text(
-            json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
-        )
-        print(f"opted in: {project}  ({_HUB_CONFIG_PATH})")
+    try:
+        added = _opt_in(project)
+    except (OSError, ValueError) as err:
+        print(f"!! {_HUB_CONFIG_PATH} cannot be read or written ({err}) - left "
+              "as it is. Mend it by hand, then run this again.", file=sys.stderr)
+        return 1
+    print(f"opted in: {project}  ({_HUB_CONFIG_PATH})" if added
+          else f"already opted in: {project}")
     host = _sanitize_ident(platform.node() or "unknown-host")
     print(f"derived identity: name={_sanitize_ident(f'{repo}-{host}')}  project={project}")
     marker = pathlib.Path(cwd) / AGENT_MARKER_PATH
@@ -1802,13 +1831,24 @@ def _merge_memory_index(
     return merged, len(additions)
 
 
+async def _hub_answer(
+    session: Any, tool: str, args: dict[str, Any]
+) -> tuple[str, bool]:
+    """(text, whether the tool FAILED). A failed tool answers like any other,
+    with its error as the text, and that text must never pass for a file."""
+    result = await session.call_tool(tool, args)
+    return _extract_text(result), bool(getattr(result, "isError", False))
+
+
 async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int:
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
     mem_dir = _claude_memory_dir(cwd)
     if not mem_dir.is_dir():
-        print(f"!! no memory dir on this machine: {mem_dir}", file=sys.stderr)
+        from mcp_hub.reclaim import NO_MEMORY_DIR
+
+        print(f"!! {NO_MEMORY_DIR}: {mem_dir}", file=sys.stderr)
         return 1
     files = sorted(p for p in mem_dir.glob("*.md") if p.is_file())
     if not files:
@@ -1821,11 +1861,9 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            async def call(tool: str, args: dict[str, Any]) -> str:
-                return _extract_text(await session.call_tool(tool, args)) or ""
-
+            lost = 0
             for p in files:
-                result = await call("memory_put", {
+                result, _ = await _hub_answer(session, "memory_put", {
                     "project": project,
                     "filename": p.name,
                     "content": p.read_text(encoding="utf-8"),
@@ -1835,16 +1873,32 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
                     # No twin is told: there is no new snapshot to pull.
                     print(f"!! {p.name}: {result}", file=sys.stderr)
                     return 1
+                # Only the hub's own word for "saved" counts. An error, or a
+                # reason in plain words, is a file that is not on the hub.
+                if not result.startswith("staged "):
+                    lost += 1
+                    print(f"!! {p.name}: {result or 'no answer'}", file=sys.stderr)
+                    continue
                 print(f"  {p.name}: {result}")
+            if lost:
+                # Exit 1 is what stops a caller from treating this machine's
+                # memory as saved.
+                print(f"!! NOT exported: {lost} of {len(files)} file(s). No "
+                      "clone was told. Run memory-export again.", file=sys.stderr)
+                return 1
 
             # Twin notification — reuse send()'s full wake semantics rather
             # than duplicating delivery logic hub-side.
-            twins_text = await call(
-                "list_twins", {"project": project, "exclude_agent": name}
+            twins_text, failed = await _hub_answer(
+                session, "list_twins", {"project": project, "exclude_agent": name}
             )
-            twins = [t for t in twins_text.splitlines() if t.strip()]
-            for twin in twins:
-                await call("send", {
+            if failed:
+                print(f"!! the other clones were not told: {twins_text}",
+                      file=sys.stderr)
+                twins_text = ""
+            twins = []
+            for twin in filter(str.strip, twins_text.splitlines()):
+                said, failed = await _hub_answer(session, "send", {
                     "from_agent": name,
                     "to": twin,
                     "message": (
@@ -1856,6 +1910,10 @@ async def _memory_export(hub_url: str, name: str, project: str, cwd: str) -> int
                     ),
                     "priority": "normal",
                 })
+                if failed or _is_refusal(said):
+                    print(f"!! {twin} was not told: {said}", file=sys.stderr)
+                else:
+                    twins.append(twin)
             print(
                 f"exported {len(files)} file(s) from {mem_dir}\n"
                 f"notified {len(twins)} twin(s): {', '.join(twins) or '(none online)'}"
@@ -1884,11 +1942,9 @@ async def _memory_import(
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            async def call(tool: str, args: dict[str, Any]) -> str:
-                return _extract_text(await session.call_tool(tool, args)) or ""
-
-            listing = await call("memory_list", {"project": project})
-            if _is_refusal(listing):
+            listing, failed = await _hub_answer(
+                session, "memory_list", {"project": project})
+            if failed or _is_refusal(listing):
                 print(f"!! {listing}", file=sys.stderr)
                 return 1
             entries = [ln.split("\t") for ln in listing.splitlines() if ln.strip()]
@@ -1896,8 +1952,23 @@ async def _memory_import(
                 print(f"nothing staged on the hub for {project}")
                 return 0
 
-            # Nothing is written until every file has been fetched: a
-            # refusal halfway leaves this machine's memory as it was.
+            async def fetch(fname: str, staged_hash: str | None) -> str | None:
+                """The staged file, or None (and why, on stderr) when what
+                came back is not the file the listing named."""
+                said, failed = await _hub_answer(
+                    session, "memory_get", {"project": project, "filename": fname})
+                if failed or (_is_refusal(said) if staged_hash is None
+                              else _text_digest(said) != staged_hash):
+                    why = said if failed or _is_refusal(said) else (
+                        "the hub's answer is not the file it listed (it may "
+                        "have just been replaced)")
+                    print(f"!! {fname}: {why}\n!! nothing was imported",
+                          file=sys.stderr)
+                    return None
+                return said
+
+            # Nothing is written until every file has been fetched: a failure
+            # halfway leaves this machine's memory as it was.
             fetched: dict[str, str] = {}
             imported: list[str] = []
             skipped: list[str] = []
@@ -1910,11 +1981,8 @@ async def _memory_import(
                     skipped.append(f"{fname} (unsafe name)")
                     continue
                 if fname == "MEMORY.md":
-                    staged_index = await call(
-                        "memory_get", {"project": project, "filename": fname}
-                    )
-                    if _is_refused_file(staged_index, staged_hash):
-                        print(f"!! {staged_index}", file=sys.stderr)
+                    staged_index = await fetch(fname, staged_hash)
+                    if staged_index is None:
                         return 1
                     continue  # merged below, never bulk-written
                 target = mem_dir / fname
@@ -1932,11 +2000,8 @@ async def _memory_import(
                 if dry_run:
                     imported.append(f"{fname} (dry-run)")
                     continue
-                content = await call(
-                    "memory_get", {"project": project, "filename": fname}
-                )
-                if _is_refused_file(content, staged_hash):
-                    print(f"!! {content}", file=sys.stderr)
+                content = await fetch(fname, staged_hash)
+                if content is None:
                     return 1
                 fetched[fname] = content
                 imported.append(fname)
@@ -1991,12 +2056,6 @@ async def _memory_import(
     return 0
 
 
-def _is_refused_file(content: str, staged_hash: str | None) -> bool:
-    """The hub answered with a refusal instead of the file. A file whose own
-    text opens with those words still matches the hash the listing gave."""
-    return _is_refusal(content) and _text_digest(content) != staged_hash
-
-
 def _text_digest(text: str) -> str:
     """Truncated sha256 of TEXT content — mirrors the server's memory_list
     hash. Computed on decoded text (not raw bytes) so CRLF/LF differences
@@ -2024,10 +2083,10 @@ async def _memory_verify(
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            result = await session.call_tool("memory_list", {"project": project})
-            listing = _extract_text(result) or ""
+            listing, failed = await _hub_answer(
+                session, "memory_list", {"project": project})
 
-    if _is_refusal(listing):
+    if failed or _is_refusal(listing):
         print(f"!! {listing}", file=sys.stderr)
         return 1
 
@@ -3660,6 +3719,7 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
     created — finish by hand, and the message says how).
     """
     from mcp_hub.fleet_tree import _edge_state
+    from mcp_hub.reclaim import IN_VOLUME, QUIET
 
     if not args.target:
         print("name the placement to move (mcp-hub placements list)",
@@ -3784,6 +3844,15 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
         if reclaim.get("destroy") == "done":
             print("  destroy reported done")
             break
+        if reclaim.get("reason"):
+            print(f"\n{src} did not destroy {seat}: {reclaim['reason']}\n"
+                  f"NOTHING was created on {dst}. Fix that on {src} and run the "
+                  f"move again, or lose it on purpose:\n"
+                  f"  mcp-hub placements reclaim {args.target} --yes --force\n"
+                  f"  mcp-hub placements list          # confirm destroy done\n"
+                  f"  mcp-hub placements set --seat {seat} --machine {dst} "
+                  f"--substrate {substrate}", file=sys.stderr)
+            return 2
         if time.time() >= deadline:
             print(f"\ntimed out after {args.timeout}s waiting for {src} to "
                   f"finish the reclaim (harvest={reclaim.get('harvest','?')} "
@@ -3809,18 +3878,20 @@ def _placements_move(args: argparse.Namespace, api: Any) -> int:
     print(f"moved {seat}: {src} -> {dst}")
     print("written to the hub. Nothing has happened on the destination yet — "
           f"{dst}'s `edge apply` realizes it and reports what it OBSERVED.")
-    if substrate == "docker" and not no_harvest:
+    if harvest_state == IN_VOLUME:
+        print(f"\n⚠️  the container on {src} was stopped, so its memory was not "
+              f"sent to the hub. It is still in the volume on {src}; {seat} on "
+              f"{dst} starts without it.")
+    elif substrate == "docker" and not no_harvest:
         print(f"  memory is staged hub-side by PROJECT, so re-attach it there:"
               f"\n    mcp-hub memory-import      (run on {dst})")
 
-    # B6, named rather than discovered: the edge runs harvest -> verify ->
-    # destroy unconditionally, so a harvest that failed did NOT stop the
-    # destroy. Gating that changes reclaim semantics for every caller and is
-    # deferred to its own decision; until then the risk is stated here.
-    if harvest_state and harvest_state not in ("done", "pending"):
-        print(f"\n⚠️  the harvest phase reported '{harvest_state}'. The edge "
-              f"runs harvest -> verify -> destroy unconditionally, so the "
-              f"destroy went ahead regardless — check what landed before "
+    # An edge of this version stops at a failed harvest, so this is a forced
+    # reclaim or an older edge.
+    if harvest_state not in (*QUIET, IN_VOLUME):
+        print(f"\n⚠️  the harvest phase reported '{harvest_state}' and the "
+              f"destroy went ahead: it was forced, or {src} runs an older edge, "
+              f"which destroys unconditionally. Check what landed before "
               f"relying on {seat}'s memory on {dst}.")
 
     # B5: the seat declaration and workspace SHOULD outlive a move — that is
@@ -3838,6 +3909,7 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
     DESIRED state to the hub and returns. The named machine's `edge apply`
     is what makes it true, and `status` reports which of those has happened.
     """
+    from mcp_hub import reclaim
     from mcp_hub.operator_api import ApiUnavailable, OperatorApi, api_base
 
     if api is None:
@@ -3845,6 +3917,10 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
     if refuse_unhonoured_dry_run(
         args, ("list", "set", "reclaim", "unplace", "move")
     ):
+        return 1
+    force = getattr(args, "force", False)
+    if force and args.action != "reclaim":
+        print("--force belongs to `reclaim` only", file=sys.stderr)
         return 1
 
     try:
@@ -3856,13 +3932,27 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
             if not rows:
                 print("no placements — nothing is scheduled anywhere")
                 return 0
-            pending = 0
+            pending = stuck = 0
             for p in rows:
                 obs = (p.get("observed") or {}).get("state") or "—"
                 status = p.get("status", "")
                 pending += status == "pending-edge"
                 print(f"{p['id']:<14} {p['seat']:<30} {p['machine']:<16} "
                       f"want {p['desired']:<9} saw {obs:<9} {status}")
+                rec = p.get("reclaim") or {}
+                if p["desired"] != "reclaimed":
+                    continue
+                if rec.get("reason") and rec.get("destroy") != "done":
+                    stuck += 1
+                    print(f"  not destroyed: {rec['reason']}")
+                elif (rec.get("destroy") == "done"
+                      and rec.get("harvest", "") not in reclaim.QUIET):
+                    print(f"  memory: {rec['harvest']}"
+                          + (f" ({rec['reason']})" if rec.get("reason") else ""))
+            if stuck:
+                print(f"\n{stuck} reclaim(s) stopped before the destroy. Fix the "
+                      "reason and the next edge pass goes on by itself, or lose "
+                      f"it on purpose: {reclaim.FORCE_HINT}")
             if pending:
                 # The single most likely cause, named rather than left to be
                 # rediscovered: `edge apply` is a one-shot and nothing runs it
@@ -3890,9 +3980,17 @@ def placements_command(args: argparse.Namespace, api: Any = None) -> int:
                     seat_name = p.get("seat", "")
                     machine = p.get("machine", "")
                     break
-            api.reclaim_placement(args.target)
-            print(f"{args.target}: reclaim requested — the machine's next edge "
-                  "pass harvests memory, verifies, then destroys")
+            if force:
+                api.reclaim_placement(args.target, force=True)
+                print(f"{args.target}: FORCED reclaim requested — the machine's "
+                      "next edge pass destroys it even if its memory cannot be "
+                      "saved or work in it is on no remote")
+            else:
+                api.reclaim_placement(args.target)
+                print(f"{args.target}: reclaim requested — the machine's next edge "
+                      "pass harvests memory, verifies, then destroys. It stops "
+                      "before the destroy if something would be lost; "
+                      "`placements list` says why")
             _report_leftovers(api, seat_name, machine)
             return 0
 
@@ -5139,21 +5237,20 @@ def _settings_model(cwd: str) -> dict[str, Any] | None:
     }
 
 
-async def _mute_squad(hub_url: str, name: str, squad: str, muted: bool) -> str:
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-
-    async with streamablehttp_client(
-            _ephemeral_hub_url(hub_url), timeout=15,
-            **_with_agent_key(name)) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            return _extract_text(await session.call_tool(
-                "mute_squad", {"name": name, "squad": squad, "muted": muted}
-            )) or ""
+class HubSaidNo(RuntimeError):
+    """The hub answered, and did not do it. Its own words are the message."""
 
 
-async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
+async def _ask_hub_to(
+    hub_url: str, name: str, tool: str, args: dict[str, Any],
+    yes: tuple[str, ...],
+) -> str:
+    """Have the hub do one thing as `name`; its answer, or HubSaidNo.
+
+    Only the words the hub uses for "done" count. A refusal, an invalid value
+    and a failed tool all arrive as ordinary text, each worded differently, so
+    looking for a no would miss the next one somebody writes.
+    """
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
@@ -5162,27 +5259,35 @@ async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
     ) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            return _extract_text(await session.call_tool(
-                "focus",
-                {"agent_name": name, "minutes": minutes, "reason": reason},
-            )) or ""
+            said, failed = await _hub_answer(session, tool, args)
+    # Raised out here: from inside the client it would come out wrapped, with
+    # the wrapper's words in place of the hub's.
+    if failed or not said.startswith(yes):
+        raise HubSaidNo(said or "the hub gave no answer")
+    return said
+
+
+async def _mute_squad(hub_url: str, name: str, squad: str, muted: bool) -> str:
+    return await _ask_hub_to(
+        hub_url, name, "mute_squad",
+        {"name": name, "squad": squad, "muted": muted},
+        yes=(f"Squad '{squad}' ",))
+
+
+async def _set_focus(hub_url: str, name: str, minutes: int, reason: str) -> str:
+    return await _ask_hub_to(
+        hub_url, name, "focus",
+        {"agent_name": name, "minutes": minutes, "reason": reason},
+        yes=("Focus on ", "Focus off "))
 
 
 async def _send_dm(hub_url: str, frm: str, to: str, message: str,
                    priority: str, in_reply_to: str) -> str:
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
-
-    async with streamablehttp_client(
-        _ephemeral_hub_url(hub_url), timeout=15, **_with_agent_key(frm)
-    ) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            return _extract_text(await session.call_tool(
-                "send",
-                {"from_agent": frm, "to": to, "message": message,
-                 "priority": priority, "in_reply_to": in_reply_to},
-            )) or ""
+    return await _ask_hub_to(
+        hub_url, frm, "send",
+        {"from_agent": frm, "to": to, "message": message,
+         "priority": priority, "in_reply_to": in_reply_to},
+        yes=("Message sent to ", "Message queued for "))
 
 
 def send_command(args: argparse.Namespace) -> int:
@@ -5216,7 +5321,7 @@ def send_command(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"!! send failed: {exc}", file=sys.stderr)
         return 1
-    print(reply or f"sent to {args.to}")
+    print(reply)
     return 0
 
 
@@ -5240,7 +5345,7 @@ def focus_command(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"!! focus failed: {exc}", file=sys.stderr)
         return 1
-    print(reply or f"{name}: focus {'off' if minutes <= 0 else f'{minutes}m'}")
+    print(reply)
     return 0
 
 
@@ -5258,7 +5363,7 @@ def mute_command(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"!! mute failed: {exc}", file=sys.stderr)
         return 1
-    print(reply or f"{args.agent}: {args.squad} {'muted' if muted else 'unmuted'}")
+    print(reply)
     _record_mute_in_cache(args.agent, args.squad, muted)
     return 0
 
@@ -9303,6 +9408,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes", action="store_true",
         help="reclaim: skip the confirmation — it DESTROYS the substrate. "
              "unplace: confirm abandoning a seat last observed RUNNING",
+    )
+    placements.add_argument(
+        "--force", action="store_true",
+        help="reclaim: destroy even when the memory could not be saved or work "
+             "in the container is on no remote. What was lost is recorded",
     )
     placements.add_argument("--dry-run", action="store_true",
                             help="print what would change; write nothing")

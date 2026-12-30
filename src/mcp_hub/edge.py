@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mcp_hub import reclaim
 from mcp_hub.spec_guard import (
     SEAT_STATE_DIR,
     check_credential_policy,
@@ -503,13 +504,17 @@ def discover_workspaces(scan_dirs: list[Path]) -> list[dict[str, Any]]:
 
 
 def observed_report(
-    placement: dict[str, Any], enumeration: dict[str, Any]
+    placement: dict[str, Any], enumeration: dict[str, Any],
+    said: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the observed-state report for one placement from enumeration.
 
     State comes ONLY from what was enumerated — never from the placement's
     own `desired` field. An empty enumeration is refused: it would make the
     report an assertion over an empty set.
+
+    `said` is what this pass's reclaim came to (reclaim.reclaim_step). A seat
+    still standing with a reason not to destroy it is `reclaim-stuck`.
     """
     if not enumeration:
         raise ValueError(
@@ -581,7 +586,16 @@ def observed_report(
     # `is False` deliberately — an ABSENT key is unknown, not a mismatch.
     if state == "running" and enumeration.get("image_matches") is False:
         state = "stale-image"
-    return {"state": state, "enumeration": enumeration}
+    if not said:
+        return {"state": state, "enumeration": enumeration}
+    said = dict(said)
+    undestroyed = said.pop("undestroyed", "")
+    if undestroyed and state != "reclaimed":
+        said["reason"] = "; ".join(filter(None, [
+            said.get("reason"), f"it could not be removed: {undestroyed}"]))
+    if said.get("reason") and state not in ("reclaimed", "leftover"):
+        state = reclaim.STUCK
+    return {"state": state, "enumeration": enumeration, "reclaim": said}
 
 
 def seed_first_launch(folder: str, claude_json: Path | None = None) -> bool:
@@ -818,6 +832,28 @@ def _prompt_submitted(pane: str, text: str) -> str:
             "settling — submission unverified")
 
 
+# Claude's own footer, and the wording of its questions. Mirrors
+# compaction_safe_to_type / classify_text in squad/squad: change both.
+_CHROME = re.compile(r"accept edits on|manual mode on|plan mode on|"
+                     r"bypass permissions on|for agents|ctx \[")
+_QUESTION = re.compile(r"❯ 1\. Yes|Do you want to|Do you trust|Trust this folder|"
+                       r"No, and tell Claude|requires approval|Resume from summary|"
+                       r"[Ee]nter to confirm|[Ee]sc to cancel|[Tt]ab to amend")
+
+
+def _at_input_box(pane: str) -> bool:
+    """Claude's footer is at the bottom of the pane with no question under it.
+
+    Mid-turn counts: claude queues what is typed then. A screen this does not
+    recognise does not count, whatever it is, because Enter would answer it.
+    """
+    lines = [ln for ln in pane.splitlines() if ln.strip()]
+    footer = [i for i, ln in enumerate(lines) if _CHROME.search(ln)]
+    if not footer or footer[-1] < len(lines) - 3:
+        return False
+    return not any(_QUESTION.search(ln) for ln in lines[footer[-1] + 1:])
+
+
 # How recently a tmux client must have been active for the seat's pane to
 # count as IN USE — someone at that keyboard. Same default as squad's
 # SQUAD_IN_USE_SECONDS (600): the edge and squad answer one question, "is
@@ -963,6 +999,16 @@ def realize_seat_action(
         sent: dict[str, Any] = {"sent": "Escape"}
     else:
         text = str(action.get("args", {}).get("text") or "")
+        if not _at_input_box(before):
+            return {
+                "status": "refused",
+                "observed": {
+                    "why": "the screen is not claude's input box (a question, "
+                           "a shell, or something the edge does not know) — "
+                           "nothing was typed; open the seat and look",
+                },
+                "pane_after": None,
+            }
         # Two sends, deliberately. `send-keys "<text>" Enter` in one call
         # makes tmux interpret the literal as a KEY NAME whenever it happens
         # to match one — a prompt whose text is "Enter" or "C-c" would be
@@ -975,6 +1021,19 @@ def realize_seat_action(
             # Settle before Enter — see SEAT_SETTLE_SECONDS. An Enter in the
             # same instant as the text left it unsubmitted on an idle lane.
             pause(SEAT_SETTLE_SECONDS)
+            # Looked at again: the Enter is the half that answers a question,
+            # and one can open in the second since the first look.
+            readable, now = _capture_pane(seat, runner)
+            if not (readable and _at_input_box(now)):
+                return {
+                    "status": "failed",
+                    "observed": {
+                        "sent": "text", "chars": len(text),
+                        "why": "Enter was not sent: the screen stopped being "
+                               "claude's input box after the text went in",
+                    },
+                    "pane_after": now if readable else None,
+                }
             rc, out = runner(_seat_tmux_argv(seat, ["send-keys", "Enter"]))
         sent = {"sent": "text+Enter", "chars": len(text)}
 
@@ -1084,6 +1143,108 @@ def write_held_mirror(held: dict[str, dict[str, Any]],
         return False
 
 
+def _holds_last_seen(now: float) -> dict[str, dict[str, Any]]:
+    """The holds the last pass left on disk that have not run out.
+
+    Only for a seat whose read FAILED this pass. Anything unreadable is no
+    hold: the mirror fails open, like everything that reads it.
+    """
+    try:
+        rows = json.loads(held_lanes_path().read_text(encoding="utf-8"))["held"]
+        items = list(rows.items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    live: dict[str, dict[str, Any]] = {}
+    for seat, row in items:
+        try:
+            if float(row["until"]) > now:
+                live[seat] = row
+        except (KeyError, TypeError, ValueError):
+            continue
+    return live
+
+
+# A waiting action expires on the hub after two minutes; a note is kept well
+# past that, and then dropped so the file cannot grow.
+_TYPED_KEEP_SECONDS = 900.0
+
+
+def typed_notes_path() -> Path:
+    """Where the edge notes which seat actions it has already carried out."""
+    return held_lanes_path().with_name("seat-typed.json")
+
+
+def _typed_notes(now: float) -> dict[str, dict[str, Any]]:
+    """`<seat>/<action id>` to {"at", "report"}, for actions the hub has not
+    confirmed. `report` is null while the keys are being sent."""
+    try:
+        rows = json.loads(typed_notes_path().read_text(encoding="utf-8"))
+        return {k: v for k, v in rows.items()
+                if now - float(v["at"]) < _TYPED_KEEP_SECONDS}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _write_typed_notes(notes: dict[str, dict[str, Any]]) -> bool:
+    target = typed_notes_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(notes), encoding="utf-8")
+        tmp.replace(target)
+        return True
+    except OSError:
+        return False
+
+
+def _realize_once(seat_id: str, action: dict[str, Any], seat: dict[str, Any],
+                  runner: Any) -> dict[str, Any]:
+    """`realize_seat_action`, with the keys sent at most once per action.
+
+    The hub hands an action out until it has the report. A report that got
+    lost would have the same words typed again on the next pass, so what was
+    done is noted here first and only the report is repeated.
+    """
+    if action.get("kind") not in _SEAT_KEYSTROKE_VERBS:
+        return realize_seat_action(action, seat, runner)
+    key = f"{seat_id}/{action['id']}"
+    notes = _typed_notes(time.time())
+    if key in notes:
+        return notes[key].get("report") or {
+            "status": "failed",
+            "observed": {"why": "the edge was stopped while it was typing this; "
+                                "it may have been typed, wholly or in part, and "
+                                "is not typed again. Open the seat and look"},
+            "pane_after": None,
+        }
+    notes[key] = {"at": time.time(), "report": None}
+    if not _write_typed_notes(notes):
+        return {
+            "status": "refused",
+            "observed": {"why": f"nothing was typed: {typed_notes_path()} could "
+                                f"not be written, and without that note a lost "
+                                f"report would type this twice"},
+            "pane_after": None,
+        }
+    report = realize_seat_action(action, seat, runner)
+    # Neither the screen nor the words are kept on disk.
+    notes[key]["report"] = {
+        "status": report["status"],
+        "observed": {k: v for k, v in (report.get("observed") or {}).items()
+                     if k in ("sent", "chars", "why", "client_tty")},
+        "pane_after": None,
+    }
+    _write_typed_notes(notes)
+    return report
+
+
+def _forget_typed(seat_id: str, action_id: Any) -> None:
+    """The hub has the report, so the note has done its work."""
+    notes = _typed_notes(time.time())
+    if notes.pop(f"{seat_id}/{action_id}", None) is not None:
+        _write_typed_notes(notes)
+
+
 def seat_control_pass(
     api: Any, placements: list[dict[str, Any]], runner: Any,
     machine: str = "",
@@ -1109,12 +1270,16 @@ def seat_control_pass(
     realized: list[dict[str, Any]] = []
     streamed = 0
     errors: list[str] = []
-    # Rebuilt from scratch every pass, never merged into what is already on
-    # disk: a hold that has been released or has expired must DISAPPEAR from
-    # the mirror. Accumulating would make release the one operation the file
-    # cannot express, and a hold nothing can lift is the failure this verb's
-    # mandatory expiry exists to prevent.
+    # Rebuilt from what the hub ANSWERS every pass: a hold that has been
+    # released or has expired must DISAPPEAR from the mirror. Accumulating
+    # would make release the one operation the file cannot express, and a hold
+    # nothing can lift is the failure this verb's mandatory expiry exists to
+    # prevent. A read that FAILED is not an answer: that seat keeps the hold
+    # last seen, up to the hold's own expiry, or one hub error would read as
+    # every lane released and squad would start them.
     held: dict[str, dict[str, Any]] = {}
+    last_seen = _holds_last_seen(time.time())
+    answered: set[str] = set()
 
     def _drive(seat_id: str, seat: dict[str, Any]) -> None:
         nonlocal streamed
@@ -1123,8 +1288,9 @@ def seat_control_pass(
             for action in actions:
                 if action.get("status") != "pending":
                     continue
-                report = realize_seat_action(action, seat, runner)
+                report = _realize_once(seat_id, action, seat, runner)
                 api.report_seat_action(seat_id, action["id"], report)
+                _forget_typed(seat_id, action["id"])
                 realized.append({"seat": seat_id, "id": action["id"],
                                  "kind": action.get("kind"),
                                  "status": report["status"]})
@@ -1133,9 +1299,12 @@ def seat_control_pass(
             # rather than one interval late — one interval is one heal cycle,
             # which is exactly long enough for the sweep to undo it.
             state = _hold_state(api.pull_seat_actions(seat_id), time.time())
+            answered.add(seat_id)
             if state:
                 held[seat_id] = state
         except Exception as exc:  # noqa: BLE001 — one seat must not stop the rest
+            if seat_id in last_seen:
+                held[seat_id] = last_seen[seat_id]
             errors.append(f"{seat_id}: actions: {exc}")
 
         try:
@@ -1181,6 +1350,10 @@ def seat_control_pass(
         except Exception as exc:  # noqa: BLE001 — discovery must not stop placements
             errors.append(f"lane discovery: {exc}")
             lane_rows = []
+            # Which lanes there are is unknown, so none of them was released.
+            for seat_id, row in last_seen.items():
+                if seat_id not in answered:
+                    held[seat_id] = row
         for srow in lane_rows:
             spec = srow.get("spec") or {}
             if spec.get("substrate") != "lane":
@@ -1276,11 +1449,26 @@ class SquadExecutor:
             cmd = ["squad", "rm", seat]
         else:
             return {**base, "skipped": True, "reason": f"unknown op '{op}'"}
-        if op == "harvest" and seat_spec.get("folder"):
-            rc, out = self._run(cmd, cwd=seat_spec["folder"])
+        if op == "harvest":
+            folder = seat_spec.get("folder") or next(
+                (r["worktree"] for r in local_roster() if r["agent"] == seat), "")
+            if not folder:
+                # The command reads the seat's identity from its folder. Run
+                # anywhere else it saves some other project's memory.
+                rc, out = 1, "neither the hub nor this machine's roster names its folder"
+            else:
+                rc, out = self._run(cmd, cwd=folder)
+            return {**base, "rc": rc, "output": out[-400:],
+                    "harvest": reclaim.harvest_word(rc, out)}
         else:
             rc, out = self._run(cmd)
         return {**base, "rc": rc, "output": out[-400:]}
+
+    def unsaved_work(self, seat: str, seat_spec: dict[str, Any], running: bool,
+                     record: dict[str, Any]) -> dict[str, str]:
+        """Nothing to look for: `squad rm` takes the seat off the roster and
+        leaves its folder where it is."""
+        return {}
 
 
 class DockerExecutor:
@@ -1602,6 +1790,12 @@ class DockerExecutor:
             argv += list(cmd) if isinstance(cmd, list) else [str(cmd)]
         return argv
 
+    def unsaved_work(self, seat: str, seat_spec: dict[str, Any], running: bool,
+                     record: dict[str, Any]) -> dict[str, str]:
+        return reclaim.unsaved_work(
+            self._run, seat, (seat_spec or {}).get("spec") or {}, running,
+            record, SEAT_WORK_DIR)
+
     def execute(self, action: dict[str, Any],
                 seat_spec: dict[str, Any]) -> dict[str, Any]:
         op = action["op"]
@@ -1618,8 +1812,15 @@ class DockerExecutor:
             # nothing to harvest and saying so beats running a no-op that
             # LOOKS like it preserved something.
             if not spec.get("memory_volume"):
-                return {**base, "skipped": True,
+                return {**base, "skipped": True, "harvest": reclaim.NOTHING,
                         "reason": "no memory_volume in spec — nothing to harvest"}
+            if action.get("running") is False:
+                # `docker exec` needs a running container, and a finished
+                # headless seat is a stopped one. Its memory is on the volume,
+                # which `docker rm` leaves on this machine.
+                return {**base, "skipped": True, "harvest": reclaim.IN_VOLUME,
+                        "reason": "the container is stopped; its memory stays "
+                                  "in its volume on this machine"}
             agents = spec.get("agents") or []
             if agents:
                 # A POD harvests ONCE PER AGENT. `memory-export` resolves
@@ -1628,27 +1829,42 @@ class DockerExecutor:
                 # mechanism the 1:1 seat gets for free from the image's
                 # WORKDIR, made explicit because there are now N of them.
                 results = []
-                for a in agents:
-                    ident = str((a or {}).get("identity") or "")
-                    if not ident:
-                        continue
+                # Those that failed last time go first, and the first failure
+                # ends it: an export tells the seat's clones, and a stuck pod
+                # is tried on every pass. A forced one tries them all.
+                idents = [str((a or {}).get("identity") or "") for a in agents]
+                last_time = action.get("first") or []
+                idents.sort(key=lambda i: i not in last_time)
+                for ident in filter(None, idents):
                     rc, out = self._run([
                         "docker", "exec", "-w", f"{SEAT_WORK_DIR}/{ident}",
                         seat, "mcp-hub", "memory-export",
                     ])
-                    results.append({"identity": ident, "rc": rc,
+                    word = reclaim.harvest_word(rc, out)
+                    if word == reclaim.NOTHING:
+                        rc = 0
+                    results.append({"identity": ident, "rc": rc, "harvest": word,
                                     "output": out[-200:]})
+                    if rc and not action.get("forced"):
+                        break
                 # The WORST rc wins. A pod where one agent's export failed has
                 # NOT been harvested, and reporting 0 because the others
                 # succeeded would let reclaim destroy the container on the
                 # strength of a partial save — which is the whole failure this
                 # step exists to prevent.
+                words = {r["harvest"] for r in results}
                 return {**base, "rc": max((r["rc"] for r in results), default=0),
                         "agents": results,
+                        "harvest": next((w for w in (reclaim.FAILED, reclaim.SAVED)
+                                         if w in words), reclaim.NOTHING),
                         "output": "; ".join(
-                            f"{r['identity']}: rc={r['rc']}" for r in results
+                            f"{r['identity']}: rc={r['rc']}"
+                            + (f" {r['output'].strip()}" if r["rc"] else "")
+                            for r in results
                         ) or "no identities in manifest"}
-            cmd = ["docker", "exec", seat, "mcp-hub", "memory-export"]
+            rc, out = self._run(["docker", "exec", seat, "mcp-hub", "memory-export"])
+            return {**base, "rc": rc, "output": out[-400:],
+                    "harvest": reclaim.harvest_word(rc, out)}
         elif op == "materialize":
             if not spec.get("image"):
                 # Refuse rather than guess: a wrong image would start the
@@ -2092,7 +2308,8 @@ def edge_apply(
             }
         return state
 
-    actions = plan(placements, enumerate_now())
+    before = enumerate_now()
+    actions = plan(placements, before)
     # Injectable seeder: production seeds the real ~/.claude.json; tests
     # inject a recorder. A side-effecting default reachable from tests wrote
     # a bogus entry into a REAL claude.json once (2026-07-29) — hence
@@ -2113,13 +2330,22 @@ def edge_apply(
     executors = {"worktree": SquadExecutor(runner), "docker": DockerExecutor(runner)}
     specs = {p["seat"]: (p.get("seat_spec") or {}) for p in placements}
     results = []
+    records = {p["seat"]: (p.get("reclaim") or {}) for p in placements
+               if p.get("desired") == "reclaimed"}
+    said: dict[str, dict[str, Any]] = {}
     for a in actions:
         ex = executors.get(a.get("substrate", "worktree"))
         if ex is None:
             results.append({"op": a["op"], "seat": a["seat"], "skipped": True,
                             "reason": f"no executor for '{a.get('substrate')}'"})
             continue
-        results.append(ex.execute(a, specs.get(a["seat"], {})))
+        seat = a["seat"]
+        if seat in records:
+            results.append(reclaim.reclaim_step(
+                ex, a, specs.get(seat, {}), records[seat],
+                said.setdefault(seat, {}), before[seat]["running"]))
+            continue
+        results.append(ex.execute(a, specs.get(seat, {})))
 
     local = enumerate_now()
     # Resolve each DISTINCT spec image once — a squad of ten seats off one
@@ -2190,7 +2416,7 @@ def edge_apply(
                     sock for sock, names in sweep.items()
                     if p["seat"] in names
                 )
-        api.push_observed(p["id"], observed_report(p, enumeration))
+        api.push_observed(p["id"], observed_report(p, enumeration, said.get(p["seat"])))
         reported += 1
 
     # Seat control (cards #144/#152) rides the same pass — but AFTER the

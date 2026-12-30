@@ -17,6 +17,7 @@ accusation, and drift still outranks both open states.
 from __future__ import annotations
 
 import pathlib
+import time
 
 import pytest
 from textual.widgets import Tree
@@ -55,15 +56,28 @@ def _app(rows, note="", reachable=True, this_machine="here", scoped_to=None):
     )
 
 
-async def _ready(app, pilot):
+async def _until(pilot, true, seconds=20.0):
+    """Pump until `true()`, by the clock: a count of pumps is over in no time
+    on a busy machine, while the poll's thread has not run yet."""
+    deadline = time.monotonic() + seconds
+    while not true() and time.monotonic() < deadline:
+        await pilot.pause(0.02)
+    return true()
+
+
+async def _ready(app, pilot, ask_again=False):
     """Pump until the registry poll has landed — bounded, so a broken poll
-    fails the test rather than hanging it."""
-    for _ in range(40):
-        if app.workspaces.get("rows"):
-            await pilot.pause()
-            return
-        await pilot.pause()
-    raise AssertionError("the workspace poll never delivered any rows")
+    fails the test rather than hanging it.
+
+    `ask_again`: a poll asked for while the last one still runs, or rests, is
+    skipped, and the next is an hour away. So ask until one has landed."""
+    def landed():
+        if ask_again and not app.workspaces.get("rows"):
+            app._poll_workspaces(force=True)
+        return bool(app.workspaces.get("rows"))
+
+    assert await _until(pilot, landed), "the workspace poll never delivered any rows"
+    await pilot.pause()
 
 
 def _nodes(app, kind):
@@ -266,8 +280,7 @@ async def test_the_selection_survives_the_registry_restructuring_the_tree():
         assert loose_key == "a:here/alpha", loose_key      # hanging loose
 
         answered["yet"] = True
-        app._poll_workspaces()
-        await _ready(app, pilot)
+        await _ready(app, pilot, ask_again=True)
 
         assert app.selected is not None, "the selection was dropped"
         assert app.selected["agent"] == "alpha"
@@ -283,8 +296,7 @@ async def test_a_failing_registry_is_named_and_the_tree_survives():
         raise RuntimeError("registry exploded")
     app._workspaces_for = boom
     async with app.run_test(size=(120, 30)) as pilot:
-        for _ in range(20):
-            await pilot.pause()
+        await _until(pilot, lambda: app.workspaces.get("note"))
         assert app.is_running
         assert "registry exploded" in app.workspaces.get("note", "")
 

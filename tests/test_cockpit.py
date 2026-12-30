@@ -185,7 +185,7 @@ def test_teardown_delete_choice_passes_both_flags(box, tmp_path):
     ws = tmp_path / "demo.code-workspace"
     ws.write_text('{"folders":[],"settings":{}}', encoding="utf-8")
     out = _drive(box, "run", "squad.teardownWorkspace",
-                 answers=["delete the transported clones", "Tear down and delete"],
+                 answers=["move the transported clones", "Tear down and move"],
                  wsfile=str(ws))
     assert len(out["sent"]) == 1, out
     assert "--delete-worktrees" in out["sent"][0]
@@ -197,7 +197,7 @@ def test_teardown_declined_at_the_confirm_sends_nothing(box, tmp_path):
     ws = tmp_path / "demo.code-workspace"
     ws.write_text('{"folders":[],"settings":{}}', encoding="utf-8")
     out = _drive(box, "run", "squad.teardownWorkspace",
-                 answers=["delete the transported clones"], wsfile=str(ws))
+                 answers=["move the transported clones"], wsfile=str(ws))
     assert out["sent"] == [] and out["execs"] == [], "declining must not run anything"
     assert any("Tear down" in s for s in out["shown"]), "but it must have asked"
 

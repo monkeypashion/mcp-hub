@@ -165,21 +165,31 @@ has_remote() {
 #
 #   { "remote_exclude": ["grandpa-dev-vm-1"] }
 #
-# Empty/absent means exclude nobody. The list is the OPERATOR'S to write: this
-# function only honours it.
+# No file, or no list in it, means exclude nobody. A file that is there but
+# can't be read, or a list that isn't a list of names, keeps EVERY lane off and
+# says so: one stray comma used to read as "exclude nobody", unsaid, and the
+# next restart opened a lane the operator had closed. The list is the
+# OPERATOR'S to write: this function only honours it.
+#
+# Returns 0 = keep this lane off. "Not listed" has a status of its own (10), so
+# a python that is missing or crashes can never be taken for it.
 remote_excluded() {
-  local cfg="$HOME/.mcp-hub/config.json"
-  [ -f "$cfg" ] || return 1
-  python3 - "$cfg" "$1" <<'PYEOF'
+  local cfg="$HOME/.mcp-hub/config.json" rc=0
+  [ -e "$cfg" ] || [ -L "$cfg" ] || return 1
+  python3 - "$cfg" "$1" 2>/dev/null <<'PYEOF' || rc=$?
 import json, pathlib, sys
-cfg, agent = pathlib.Path(sys.argv[1]), sys.argv[2]
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    excluded = data.get("remote_exclude") or []
-except Exception:
-    sys.exit(1)
-sys.exit(0 if agent in excluded else 1)
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+names = data.get("remote_exclude", [])
+if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+    sys.exit(2)
+sys.exit(0 if sys.argv[2] in names else 10)
 PYEOF
+  case "$rc" in
+    0)  return 0 ;;
+    10) return 1 ;;
+  esac
+  echo "!! $1: remote access NOT added — can't read a list of names from remote_exclude in $cfg. No lane gets it until that is fixed; then restart this one." >&2
+  return 0
 }
 
 # What heal should DO about one unhealthy agent. PURE — no tmux, no pane, no
@@ -382,8 +392,8 @@ classify_text() {
   # prompt: a dialog footer as the literal last line is a dialog, wherever the
   # chrome is. Quoted text is followed by the agent's own UI, never ends there.
   lastline="$(printf '%s\n' "$t" | tail -1)"
-  if   printf '%s\n' "$below" | grep -qE '❯ 1\. [Y]es|[D]o you want to|[D]o you trust|[N]o, and tell Claude|requires [a]pproval|[R]esume from summary' \
-    || printf '%s\n' "$lastline" | grep -qE '[E]nter to confirm|[E]sc to cancel|[T]ab to amend'; then printf 'waiting'
+  if   printf '%s\n' "$below" | grep -qE '❯ 1\. [Y]es|[D]o you want to|[D]o you trust|[T]rust this folder|[N]o, and tell Claude|requires [a]pproval|[R]esume from summary' \
+    || printf '%s\n' "$lastline" | grep -qE '[Ee]nter to confirm|[Ee]sc to cancel|[T]ab to amend'; then printf 'waiting'
   # WORKING: the live spinner / tool line is PRESENT-tense with a running
   # elapsed timer in parens — "Nucleating… (~1m 55s · ↓ 6.4k tokens)",
   # "Running… (~5s · timeout 1m)". The finished line is PAST-tense with no
@@ -1002,17 +1012,17 @@ held_cache_load() {
   command -v jq >/dev/null 2>&1 || return 0
   HELD_CACHE="$(jq -r '.held | to_entries[] | [.key,
       (.value.until // 0 | tostring), (.value.held_at // 0 | tostring),
-      (.value.owner // "" | tostring),
+      (.value.owner // "" | tostring), (.value.kind // "" | tostring),
       (.value.release_condition // "no condition recorded" | tostring)]
       | map(gsub("[\u001f\n]"; " ")) | join("\u001f")' \
       "$HELD_FILE" 2>/dev/null || true)"
   HELD_CACHED=1
 }
 held_cache_field() {  # <agent> <1-based field after the name> -> value, exit 1 if no row
-  local l u h o r
-  while IFS=$'\037' read -r l u h o r; do
+  local l u h o k r
+  while IFS=$'\037' read -r l u h o k r; do
     [ "$l" = "$1" ] || continue
-    case "$2" in 1) printf '%s\n' "$u" ;; 2) printf '%s\n' "$h" ;; 3) printf '%s\n' "$o" ;; 4) printf '%s\n' "$r" ;; esac
+    case "$2" in 1) printf '%s\n' "$u" ;; 2) printf '%s\n' "$h" ;; 3) printf '%s\n' "$o" ;; 4) printf '%s\n' "$r" ;; 5) printf '%s\n' "$k" ;; esac
     return 0
   done <<< "$HELD_CACHE"
   return 1
@@ -1060,6 +1070,10 @@ held_at() { # agent -> unix time the hold was ASKED FOR, or nothing
 held_owner() { # agent -> the MECHANISM that placed the hold, or nothing (by hand)
   if [ "$HELD_CACHED" = 1 ]; then held_cache_field "$1" 3 || true; return 0; fi
   jq -r --arg a "$1" '.held[$a].owner // "" | tostring' "$HELD_FILE" 2>/dev/null || true
+}
+held_kind() { # agent -> what kind of hold ("hibernation", "brake"), or nothing
+  if [ "$HELD_CACHED" = 1 ]; then held_cache_field "$1" 5 || true; return 0; fi
+  jq -r --arg a "$1" '.held[$a].kind // "" | tostring' "$HELD_FILE" 2>/dev/null || true
 }
 
 # --- stopping a lane that is ALREADY RUNNING (#318, his ruling) -------------
@@ -1176,10 +1190,29 @@ hold_record_deferral() {  # <lane> <until> <owner>
 }
 hold_clear_deferral() { rm -f "$(hold_deferral_file "${1:?}")" 2>/dev/null || true; }
 
+# Is a turn running in this lane? Read from its screen: idle | busy | unknown.
+# The boundary stamp says a turn ENDED once; it cannot say that none started
+# since, and a lane that was idle when the hold came never writes one. Idle
+# needs two looks a second apart, because between two tool calls a screen can
+# look idle for a moment. A screen this script cannot read is unknown, never
+# idle.
+hold_turn_state() {  # <lane>
+  local t look
+  for look in 1 2; do
+    [ "$look" = 1 ] || sleep 1
+    t="$(tm capture-pane -p -t "$1" 2>/dev/null || true)"
+    case "$(classify_text "$(printf '%s\n' "$t" | grep -v '^[[:space:]]*$' | tail -20 || true)")" in
+      working|waiting) echo busy; return 0 ;;
+    esac
+    compaction_safe_to_type "$t" || { echo unknown; return 0; }
+  done
+  echo idle
+}
+
 # One held lane. Prints exactly what it did and why; never silent, because a
 # lane that vanishes without a line is indistinguishable from one that died.
 hold_enforce_one() {
-  local a="$1" hu ha now waited owner hf clock rc
+  local a="$1" hu ha now waited owner hf clock rc turn
   hu="$(held_until "$a")" || return 0              # not held — nothing to do
   tm has-session -t "=$a" 2>/dev/null || return 0  # already down; the skip
   pane_alive "$a" || return 0                      # in up_one covers restart
@@ -1226,11 +1259,28 @@ hold_enforce_one() {
     clock="$CONV_END"
   fi
 
-  if boundary_reached "$a"; then
+  turn="$(hold_turn_state "$a")"
+  if [ "$turn" = idle ]; then
+    echo "$a HELD — idle, no turn running; stopping it ($(held_reason "$a"))"
+    hold_stop_lane "$a"
+    return 0
+  fi
+  if [ "$turn" = busy ]; then
+    # A stamp here belongs to a turn that is over: another one has started.
+    boundary_clear "$a"
+  elif boundary_reached "$a"; then
     # The clean case, and the one his ruling asks for: the lane is between
     # turns, so nothing is in flight and nothing is lost.
     echo "$a HELD — stopping at its turn boundary ($(held_reason "$a"))"
     hold_stop_lane "$a"
+    return 0
+  fi
+
+  # A parked lane that somebody woke is working because it was asked to. Its
+  # hold saves tokens, it does not enforce a limit, so it never costs a turn
+  # (mcp_hub.hold.hard_stop_due says the same to the lane).
+  if [ "$(held_kind "$a")" = hibernation ]; then
+    echo "$a HELD (parked), mid-turn — waiting for its turn boundary; a parked lane is never hard-stopped"
     return 0
   fi
 
@@ -1503,7 +1553,8 @@ compaction_safe_to_type() {
   [ "$(classify_text "$(printf '%s\n' "$t" | grep -v '^[[:space:]]*$' | tail -20 || true)")" = idle ]
 }
 
-# THE door both legs type through — the ask and the exec's slash command.
+# THE door everything automatic types through: the ask, the exec's slash
+# command, and heal's nudge and reconnect.
 # Gated ONCE here, for every caller: gating the callers instead would leave
 # whichever path is added next silently unguarded. In order:
 #   1. a person in the way (pane_in_use): the ASK goes to the lane inbox and
@@ -1516,9 +1567,13 @@ compaction_safe_to_type() {
 #      above. An unsent line is visible and harmless; a pressed default is
 #      neither. (`send-keys "<text>" Enter` in one call also makes tmux read
 #      the literal as a KEY NAME wherever it matches one.)
-compaction_type() {
-  local a="$1" text="$2" mode="${3:-}" pane
-  if pane_in_use "$a"; then
+# heal's two ask step 1 themselves, just before: each has its own answer to a
+# person in the way. For them exit 2 = nothing was typed; 1 = the text went in
+# and its Enter did not, or tmux failed.
+compaction_type() {  # <agent> <text> [ask|nudge|reconnect]
+  local a="$1" text="$2" mode="${3:-}" door=compaction_type untyped=1 pane
+  case "$mode" in nudge|reconnect) door="$mode"; untyped=2 ;; esac
+  if [ "$untyped" = 1 ] && pane_in_use "$a"; then
     if [ "$mode" = ask ]; then
       if lane_inbox_put "$a" compaction_type "$text"; then
         echo "$a: pane in use ($IN_USE_BY) — the ask is left in its lane inbox for its next Stop"
@@ -1532,9 +1587,9 @@ compaction_type() {
   pane="$(tm capture-pane -p -t "$a" 2>/dev/null || true)"
   if ! compaction_safe_to_type "$pane"; then
     echo "!! $a: NOT typing — the pane is not claude's idle chrome (an unrecognised dialog, a live turn, or a screen that cannot be read)" >&2
-    return 1
+    return "$untyped"
   fi
-  ledger_note "$a" compaction_type squad "$text"
+  ledger_note "$a" "$door" squad "$text"
   tmt send-keys -l -t "$a" "$text" 2>/dev/null || return 1
   sleep 1
   pane="$(tm capture-pane -p -t "$a" 2>/dev/null || true)"
@@ -1860,6 +1915,12 @@ hold_release_pass() {
       rm -f "$f" 2>/dev/null || true   # already back by some other route
       continue
     fi
+    # Two stops, and only one of them is ending. The hand's stands.
+    if [ -e "$(want_down_flag "$a")" ]; then
+      echo "$a: held, and also stopped by hand — leaving it down"
+      rm -f "$f" 2>/dev/null || true
+      continue
+    fi
     if ! why="$(held_mirror_fresh)"; then
       echo "!! $a: hold-stopped, but the held-lanes mirror is $why — not restarting, flag kept (release fails closed)" >&2
       continue
@@ -1884,8 +1945,14 @@ hold_release_pass() {
     case " $args " in
       *" $RESUME_FLAG "*)
         echo "$a RELEASED — restarting with $RESUME_FLAG (conversation kept)"
-        rm -f "$f" 2>/dev/null || true
-        up_one "$a" ;;
+        # The flag is the only record that this lane is owed a start, so it
+        # goes when the lane is up and not before. A failure costs this lane
+        # one pass; it must not end the pass for the lanes after it.
+        if up_one "$a"; then
+          rm -f "$f" 2>/dev/null || true
+        else
+          echo "!! $a: released, but it did NOT start — flag kept, the next pass tries again" >&2
+        fi ;;
       *)
         # Named, never silent, and NOT restarted: starting it without the
         # flag would come back blank, which is a lost conversation reported
@@ -1930,14 +1997,31 @@ hold_enforce_pass() {
 # bug rather than fix it. Heal's door (relaunch_agent) writes nothing — heal
 # resurrecting a lane is not the operator saying "I want this running".
 
+# The placement rows, asked once when many lanes are about to be looked up.
+# PLACEMENTS_RC: 0 read, 1 no hub on this box, 3 the hub could not be read.
+PLACEMENTS=""; PLACEMENTS_RC=""
+placements_load() {
+  local hb
+  PLACEMENTS=""; PLACEMENTS_RC=1
+  hb="$(hub_bin)" || return 0
+  [ -n "$hb" ] || return 0
+  if PLACEMENTS="$("$hb" placements list </dev/null 2>/dev/null)"; then
+    PLACEMENTS_RC=0
+  else
+    PLACEMENTS=""; PLACEMENTS_RC=3
+  fi
+}
+
 # The one placement id for this seat (the `placements list` columns: id seat
-# machine ...). Nothing for a lane with no placement; REFUSES on two —
+# machine ...). Exit 1 for a lane with no placement; REFUSES on two (exit 2) —
 # picking either would write lifecycle intent to an arbitrary machine's seat.
+# Exit 3 when the hub could not be read: that is not "no placement", and a
+# caller that took it for one would act on a lane the edge may own.
 placement_id() {  # <seat>
-  local hb ids n
-  hb="$(hub_bin)" || return 1
-  [ -n "$hb" ] || return 1
-  ids="$("$hb" placements list </dev/null 2>/dev/null | awk -v s="$1" '$2 == s {print $1}' || true)"
+  local ids n
+  [ -n "$PLACEMENTS_RC" ] || placements_load   # in $(...), so asked afresh each time
+  [ "$PLACEMENTS_RC" = 0 ] || return "$PLACEMENTS_RC"
+  ids="$(printf '%s\n' "$PLACEMENTS" | awk -v s="$1" '$2 == s {print $1}' || true)"
   [ -n "$ids" ] || return 1
   n="$(printf '%s\n' "$ids" | grep -c . || true)"
   if [ "$n" -gt 1 ]; then
@@ -1951,8 +2035,12 @@ placement_id() {  # <seat>
 # watching, so a hub failure must not abort it — but an intent that silently
 # failed to stick is the bug being fixed, not a quieter version of it.
 set_placement_intent() {  # <seat> <running|stopped>
-  local seat="$1" want="$2" id hb
-  id="$(placement_id "$seat")" || return 0
+  local seat="$1" want="$2" id hb rc=0
+  id="$(placement_id "$seat")" || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "!! $seat: the hub could not be read, so it was NOT told to want this seat $want — if the seat has a placement, the edge will undo this act. Say it again once the hub answers" >&2
+  fi
+  [ "$rc" = 0 ] || return 0
   hb="$(hub_bin)" || return 0
   if "$hb" placements set "$id" "$want" </dev/null >/dev/null 2>&1; then
     echo "$seat: placement $id want=$want"
@@ -1963,7 +2051,48 @@ set_placement_intent() {  # <seat> <running|stopped>
 }
 
 # A hand's stop: the local marker the supervisor reads, beside the placement.
+# Empty when one lane was stopped; "down" (and "placed", when its placement
+# was told too) when `squad down` stopped them all, so `up` can take back
+# exactly that.
 want_down_flag() { echo "$HOME/.mcp-hub/want-down-$(safe_name "$1")"; }
+
+# `down` is a hand's stop for every lane in tmux, so it says what `stop` says.
+# A container seat keeps running through it and is left alone.
+down_intent() {
+  local a f row told=0
+  mkdir -p "$HOME/.mcp-hub" 2>/dev/null || true
+  placements_load
+  for a in $(agents); do
+    container_of "$a" >/dev/null && continue
+    f="$(want_down_flag "$a")"
+    rm -f "$(hold_stopped_flag "$a")" "$(hold_hand_flag "$a")" 2>/dev/null || true
+    [ -e "$f" ] || echo down > "$f" 2>/dev/null || true
+    if [ "$PLACEMENTS_RC" = 3 ]; then
+      [ "$told" = 1 ] || echo "!! the hub could not be read, so it was NOT told these seats are down — the edge will start the ones it has placements for. Run '$CMD down' again once the hub answers" >&2
+      told=1
+      continue
+    fi
+    # Only a row that still wants it up: `want <desired>` is columns 4 and 5.
+    row="$(printf '%s\n' "$PLACEMENTS" | awk -v s="$a" '$2 == s && $5 != "stopped"' || true)"
+    [ -n "$row" ] || continue
+    [ "$(cat "$f" 2>/dev/null || true)" != down ] || echo "down placed" > "$f" 2>/dev/null || true
+    set_placement_intent "$a" stopped
+  done
+  PLACEMENTS=""; PLACEMENTS_RC=""
+}
+
+# `up` starts the squad-class lanes itself. For the others it takes back the
+# mark `down` left, and nothing a hand put there.
+undo_down_intent() {
+  local a f
+  for a in $(agents); do
+    f="$(want_down_flag "$a")"
+    case "$(cat "$f" 2>/dev/null || true)" in
+      "down placed") rm -f "$f" 2>/dev/null || true; set_placement_intent "$a" running ;;
+      down)          rm -f "$f" 2>/dev/null || true ;;
+    esac
+  done
+}
 
 # --- supervise: a faculty lane that stops comes back, and only then ---------
 #
@@ -1979,7 +2108,7 @@ want_down_flag() { echo "$HOME/.mcp-hub/want-down-$(safe_name "$1")"; }
 # retried inside the grace window, so claude failing to boot cannot become a
 # respawn every two minutes.
 supervise_pass() {
-  local a s lm gmin
+  local a s lm gmin pid rc
   for a in $(agents); do
     s="$(safe_name "$a")"
     [ -e "$HOME/.mcp-hub/supervise-$s" ] || continue
@@ -1996,11 +2125,15 @@ supervise_pass() {
       continue
     fi
     tm has-session -t "=$a" 2>/dev/null && continue    # live — nothing to do
-    local pid
-    if pid="$(placement_id "$a")"; then
-      echo "$a: supervised, but placed ($pid) — the edge reconciler owns its lifecycle"
-      continue
-    fi
+    rc=0
+    pid="$(placement_id "$a")" || rc=$?
+    case "$rc" in
+      0) echo "$a: supervised, but placed ($pid) — the edge reconciler owns its lifecycle"
+         continue ;;
+      1) ;;   # no placement: this lane is ours to start
+      *) echo "!! $a: supervised and DOWN, but the hub cannot say whether the edge owns it — not starting it this pass" >&2
+         continue ;;
+    esac
     if ! has_resume "$a"; then
       echo "!! $a: supervised and DOWN, but its roster lacks $RESUME_FLAG — NOT starting it (it would come back with no conversation). Fix: $CMD resume on $a" >&2
       continue
@@ -2047,9 +2180,11 @@ up_one() {
     # client; a narrow attached client shrinks it further) — wide panes keep
     # startup dialogs unwrapped for the dance + classify greps (dash already
     # launches at 220x60 for the same reason).
-    systemd-run --user --slice="$SLICE" --scope -q tmux -L "$SOCK" new-session -d -s "$a" -c "$dir" -x 220 -y 60
+    systemd-run --user --slice="$SLICE" --scope -q tmux -L "$SOCK" new-session -d -s "$a" -c "$dir" -x 220 -y 60 \
+      || { echo "!! $a: tmux could not open a session" >&2; return 1; }
   else
-    tm new-session -d -s "$a" -c "$dir" -x 220 -y 60
+    tm new-session -d -s "$a" -c "$dir" -x 220 -y 60 \
+      || { echo "!! $a: tmux could not open a session" >&2; return 1; }
   fi
   # Tab badging depends on tmux EMITTING titles, and the global set-titles
   # flag defaults OFF — dev only worked via a hand-edited ~/.tmux.conf, and
@@ -2108,30 +2243,55 @@ short_label() {  # <agent> [sanitized-host]
 # Identity is DERIVED by the hub cli (repo-hostname / org/repo from the git
 # remote); this machine-local list is the only thing that opts a repo in.
 # Users never edit it — add/rm maintain it.
-optin_project() {
-  local verb="$1" proj="$2" cfg="$HOME/.mcp-hub/config.json"
-  mkdir -p "$HOME/.mcp-hub"
-  python3 - "$cfg" "$verb" "$proj" <<'PYEOF'
-import json, pathlib, sys
-cfg, verb, proj = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-except Exception:
-    data = {}
+optin_project() { hub_config_edit "$1" "$2"; }
+
+# The one writer of ~/.mcp-hub/config.json in this script. That file also holds
+# the name endings that keep two clones apart, so a writer that cannot read it
+# STOPS: written back as an empty one, every lane here leaves the hub and two
+# clones take one name. A missing file starts empty. The new file is swapped in
+# whole, under a lock, so no reader sees half of it and no writer loses another's
+# change. Same rule in transport-recv and in cli.py's _edit_hub_config.
+hub_config_edit() {  # add|remove <org/repo>  |  forget-suffix <worktree>
+  python3 - "$HOME/.mcp-hub/config.json" "$1" "$2" <<'PYEOF'
+import fcntl, json, os, pathlib, shutil, sys, tempfile
+link, verb, what = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+link.parent.mkdir(parents=True, exist_ok=True)
+lock = open(f"{link}.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+cfg = pathlib.Path(os.path.realpath(link))
+data = {}
+if cfg.exists():
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as err:
+        sys.exit(f"!! {link} cannot be read ({err}) - left as it is. Mend it by hand, then run this again.")
 projects = data.get("projects")
-if not isinstance(projects, list):
-    projects = []
-changed = False
-if verb == "add" and proj not in projects:
-    projects.append(proj); changed = True
-    print(f"hub opt-in: {proj}")
-elif verb == "remove" and proj in projects:
-    projects.remove(proj); changed = True
-    print(f"hub opt-out: {proj}")
-if changed:
-    data["projects"] = projects
-    cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+projects = projects if isinstance(projects, list) else []
+suffixes = data.get("workspaces")
+suffixes = suffixes if isinstance(suffixes, dict) else {}
+said = ""
+if verb == "add" and what not in projects:
+    data["projects"] = projects + [what]
+    said = f"hub opt-in: {what}"
+elif verb == "remove" and what in projects:
+    data["projects"] = [p for p in projects if p != what]
+    said = f"hub opt-out: {what}"
+elif verb == "forget-suffix" and any(
+        os.path.normpath(k) == os.path.normpath(what) for k in suffixes):
+    data["workspaces"] = {k: v for k, v in suffixes.items()
+                          if os.path.normpath(k) != os.path.normpath(what)}
+else:
+    raise SystemExit(0)
+fd, tmp = tempfile.mkstemp(dir=cfg.parent, prefix=f".{cfg.name}.")
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(data, indent=2) + "\n")
+if cfg.exists():
+    shutil.copymode(cfg, tmp)
+os.replace(tmp, cfg)
+if said:
+    print(said)
 PYEOF
 }
 
@@ -2463,8 +2623,8 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
         local upproj
         upproj="${wantproj:-$(marker_project "$dir")}"
         [ -n "$upproj" ] || upproj="folder/$(sanitize_ident "$(basename "$dir")")"
+        optin_project add "$upproj" >/dev/null || return 1
         write_hub_marker "$dir" "$owner" "$upproj"
-        optin_project add "$upproj" >/dev/null 2>&1 || true
         n_seeded="$(seed_hub_tool_permissions "$dir")"
         [ "${n_seeded:-0}" = 0 ] || echo "pre-approved $n_seeded hub tool(s) for $dir/.claude/settings.local.json — a woken agent must not stall on an approval dialog"
         # arm_comms rather than a second roster writer: it is the one place
@@ -2490,7 +2650,7 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
   # existing scratch agents are named.
   proj="$(worktree_project "$dir" 2>/dev/null || true)"
   if [ -n "$proj" ]; then
-    optin_project add "$proj" >/dev/null 2>&1 || true
+    optin_project add "$proj" >/dev/null || return 1
     name="$(mcp-hub identity --cwd "$dir" --any 2>/dev/null || true)"
   fi
   # An explicit name WINS over both — it is the hub's assignment, and the
@@ -2513,8 +2673,8 @@ add_folder() {  # squad add-folder <dir> — enrol an EXISTING folder as an agen
   # permanently-offline row.
   if [ -n "$wanthub" ] && [ -z "$proj" ]; then
     proj="${wantproj:-folder/$(sanitize_ident "$(basename "$dir")")}"
+    optin_project add "$proj" >/dev/null || return 1
     write_hub_marker "$dir" "$name" "$proj"
-    optin_project add "$proj" >/dev/null 2>&1 || true
     n_seeded="$(seed_hub_tool_permissions "$dir")"
     [ "${n_seeded:-0}" = 0 ] || echo "pre-approved $n_seeded hub tool(s) for $dir/.claude/settings.local.json — a woken agent must not stall on an approval dialog"
     echo "hub identity: $name  (project $proj, via marker — no git remote to derive from)"
@@ -2550,7 +2710,7 @@ add_agent() {  # squad add <org>/<repo> — clone/pull, opt in, enroll/migrate u
   [ -d "$dest" ] || { echo "!! clone failed for $spec"; return 1; }
   # derived identity: name = <repo>-<hostname>, project = <org>/<repo>
   name="$(sanitize_ident "$(basename "$dest")-$(hostname)")"
-  optin_project add "${spec%.git}"
+  optin_project add "${spec%.git}" || return 1
   migrate_roster_name "$dest" "$name"              # legacy-name line for this worktree -> derived
   if agents | grep -qxF -- "$name"; then echo "'$name' enrolled -> $dest"; return 0; fi
   mkdir -p "$(dirname "$CONF")"
@@ -2611,7 +2771,7 @@ rm_agent() {   # squad rm [agent] — exact inverse of add: session, roster, opt
         echo "hub opt-in KEPT: $proj — still used by '$sib'"
         optnote=" (hub opt-in kept — shared with '$sib')"
       else
-        optin_project remove "$proj"
+        optin_project remove "$proj" || true
       fi
     fi
   fi
@@ -2955,29 +3115,6 @@ transport_gate() {
   [ -z "$untracked" ] \
     || { echo "untracked files ($(printf '%s' "$untracked" | tr '\n' ' '))"; return 1; }
   return 0
-}
-
-# Register a per-worktree identity suffix (machine-local, keyed by path, so
-# it is clone-local by construction — it can never be committed and dragged
-# to another clone the way the old marker was).
-register_ws_suffix() {
-  python3 - "$HOME/.mcp-hub/config.json" "$1" "$2" <<'PYEOF'
-import json, pathlib, sys
-cfg, path, suffix = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-cfg.parent.mkdir(parents=True, exist_ok=True)
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-except Exception:
-    data = {}
-ws = data.get("workspaces")
-if not isinstance(ws, dict):
-    ws = {}
-ws[path] = suffix
-data["workspaces"] = ws
-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-print(f"  identity suffix: {suffix}")
-PYEOF
 }
 
 # Pre-seed the destination's trust + MCP approval. The launch dance
@@ -3644,25 +3781,7 @@ for k, v in ws.items():
 PYEOF
 }
 
-unregister_ws_suffix() {
-  python3 - "$HOME/.mcp-hub/config.json" "$1" <<'PYEOF'
-import json, os, pathlib, sys
-cfg, path = pathlib.Path(sys.argv[1]), sys.argv[2]
-try:
-    data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-except Exception:
-    raise SystemExit(0)
-ws = data.get("workspaces")
-if not isinstance(ws, dict):
-    raise SystemExit(0)
-want = os.path.normpath(path)
-for k in [k for k in ws if os.path.normpath(k) == want]:
-    del ws[k]
-data["workspaces"] = ws
-cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-PYEOF
-}
+unregister_ws_suffix() { hub_config_edit forget-suffix "$1"; }
 
 # Is any REMAINING roster row on this project? Teardown must not opt the repo
 # out of the hub while an original clone of it still lives here — that would
@@ -3677,9 +3796,44 @@ project_still_present() {  # any OTHER enrolled agent still in this hub project?
   return 1
 }
 
+# May this clone's folder leave its place? transport_gate asks about the branch
+# that is checked out; what is on disk also holds the other branches and the
+# stash, and those exist nowhere else.
+removal_gate() {
+  local dir="$1" b
+  transport_gate "$dir" || return 1
+  if git -C "$dir" rev-parse -q --verify refs/stash >/dev/null; then
+    echo "a stash that was never pushed"; return 1
+  fi
+  for b in $(git -C "$dir" for-each-ref --format='%(refname:short)' refs/heads); do
+    [ "$(git -C "$dir" rev-list --count "refs/heads/$b" --not --remotes)" = 0 ] \
+      || { echo "unpushed commit(s) on branch $b"; return 1; }
+  done
+  # A worktree and its clone find each other by absolute path: moving one side
+  # breaks the other. One whose folder is already gone holds nothing up.
+  while IFS= read -r b; do
+    [ ! -d "$b" ] || [ "$b" -ef "$dir" ] || { echo "a git worktree hangs off it ($b)"; return 1; }
+  done < <(git -C "$dir" worktree list --porcelain | sed -n 's/^worktree //p')
+}
+
+# Move a clone and Claude's folder for it into a dated box, and say where. A
+# teardown deletes nothing, and nothing empties these boxes by itself: that is
+# the operator's to do.
+set_clone_aside() {  # <agent> <worktree> -> the box on stdout
+  local a="$1" dir="$2" state root="$HOME/.mcp-hub/removed" box
+  state="$(dest_state_dir "$HOME" "$dir")"
+  mkdir -p "$root" && box="$(mktemp -d "$root/$(date +%Y%m%d-%H%M%S)-$a-XXXX")" || return 1
+  printf 'removed by squad teardown, %s\nagent:  %s\ncode/   was %s\nclaude/ was %s\n' \
+    "$(date -u +%Y-%m-%dT%H:%MZ)" "$a" "$dir" "$state" > "$box/WHERE-IT-WAS.txt" || return 1
+  mv "$dir" "$box/code" || return 1
+  [ ! -d "$state" ] || mv "$state" "$box/claude" \
+    || echo "!! $a: Claude's folder could not be moved and is still at $state" >&2
+  printf '%s\n' "$box"
+}
+
 teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
   local ws="$1" del="$2" dry="$3" rmws="$4"
-  local a d sfx r list plan_del="" plan_un="" proj safe state
+  local a d sfx r list plan_del="" proj safe box ignored rc=0
   ws="$(untilde "$ws")"
   [ -f "$ws" ] || { echo "!! no such workspace file: $ws" >&2; return 1; }
   list="$(ws_agents "$ws")"
@@ -3691,17 +3845,17 @@ teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
     sfx="$(ws_suffix_of "$d")"
     if [ "$del" = 0 ]; then
       printf '  UNENROL  %-30s %s\n' "$a" "(code left in place)"
-      plan_un="$plan_un $a"
     elif [ -z "$sfx" ]; then
       printf '  UNENROL  %-30s %s\n' "$a" "not a transported clone — code left in place"
-      plan_un="$plan_un $a"
-    elif ! r="$(transport_gate "$d" 2>/dev/null)"; then
+    elif ! r="$(removal_gate "$d" 2>/dev/null)"; then
       printf '  UNENROL  %-30s %s\n' "$a" "$r — code left in place"
-      plan_un="$plan_un $a"
     else
-      printf '  DELETE   %-30s %s\n' "$a" "$d"
+      printf '  REMOVE   %-30s %s\n' "$a" "$d (moved to ~/.mcp-hub/removed, not deleted)"
       printf '           %-30s %s\n' "" "+ $(dest_state_dir "$HOME" "$d")"
-      printf '           %-30s %s\n' "" "+ its trust entry in ~/.claude.json"
+      printf '           %-30s %s\n' "" "+ its trust entry in ~/.claude.json (this one is deleted)"
+      ignored="$(git -C "$d" ls-files --others --ignored --exclude-standard --directory)"
+      [ -z "$ignored" ] || printf '           %-30s %s\n' "" \
+        "+ $(printf '%s\n' "$ignored" | wc -l) ignored file(s) or folder(s) that are on no remote: $(printf '%s\n' "$ignored" | head -20 | tr '\n' ' ')"
       plan_del="$plan_del $a"
     fi
   done
@@ -3726,34 +3880,67 @@ teardown_workspace() {  # <wsfile> <delete:0|1> <dry:0|1> <rmws:0|1>
     rm -f "$HOME/.mcp-hub/heartbeat-$safe.pid" "$HOME/.mcp-hub/status-$safe.json"
     case " $plan_del " in
       *" $a "*)
-        state="$(dest_state_dir "$HOME" "$d")"
-        rm -rf "$d" "$state"
-        unregister_ws_suffix "$d"
-        echo "  deleted $a ($d)"
-        unseed_claude_trust "$d"
+        # Asked again now that its session is stopped: the plan is minutes old
+        # when somebody read it first, and the lane may have worked since.
+        if ! r="$(removal_gate "$d" 2>/dev/null)"; then
+          echo "  unenrolled $a ($r — code at $d left in place)"
+        elif box="$(set_clone_aside "$a" "$d")"; then
+          unregister_ws_suffix "$d" || rc=1
+          echo "  moved $a ($d) to $box"
+          unseed_claude_trust "$d"
+        else
+          echo "!! $a: could not be moved — code at $d left in place" >&2
+          rc=1
+        fi
         ;;
       *) echo "  unenrolled $a (code at $d left in place)" ;;
     esac
     # Opt out only when nothing else on this box still uses the project.
-    [ -n "$proj" ] && ! project_still_present "$proj" && optin_project remove "$proj"
+    [ -n "$proj" ] && ! project_still_present "$proj" && { optin_project remove "$proj" || true; }
   done
 
   if [ "$rmws" = 1 ]; then
     rm -f "$ws" && echo "  removed workspace file $ws"
   fi
+  [ "$rc" = 0 ] || { echo "!! $(ws_label "$ws") torn down, except for what is named above" >&2; return 1; }
   echo "done — $(ws_label "$ws") torn down"
 }
 
-handoff() {
-  local a="$1" dir cur
-  dir="$(untilde "$(field "$a" 2)")"; cur="$(git -C "$dir" branch --show-current)"
-  if ! git -C "$dir" diff --quiet || ! git -C "$dir" diff --cached --quiet || [ -n "$(git -C "$dir" ls-files --others --exclude-standard)" ]; then
-    local wip="wip/$a-$(date +%Y%m%d-%H%M)"
-    git -C "$dir" checkout -b "$wip"; git -C "$dir" add -A; git -C "$dir" commit -m "WIP handoff ($a)"; git -C "$dir" push -u origin "$wip"
-    echo "$a: WIP pushed on $wip (from $cur)"
-  else
-    git -C "$dir" push origin "$cur" 2>/dev/null || true; echo "$a: clean — pushed $cur"
+# Everything here leaves the machine, so nothing goes that nobody was asked
+# about: `git add -A` takes every file git was not told to ignore, and a key
+# file nobody thought to ignore is exactly that.
+handoff() { # handoff <agent> [yes]
+  local a="$1" yes="${2:-}" dir cur new out wip
+  dir="$(untilde "$(field "$a" 2)")"; cur="$(git -C "$dir" branch --show-current)" || return 1
+  new="$(git -C "$dir" ls-files --others --exclude-standard)" || return 1
+  if [ -n "$new" ]; then
+    echo "$a: files git does not track yet:"
+    printf '%s\n' "$new" | sed 's/^/     /'
+    if [ -z "$yes" ]; then
+      echo "!! nothing was committed or pushed. '$CMD handoff $a --yes' pushes these files too;" >&2
+      echo "   or put the ones that must stay here in .gitignore first." >&2
+      return 1
+    fi
   fi
+  if [ -z "$new" ] && git -C "$dir" diff --quiet && git -C "$dir" diff --cached --quiet; then
+    [ -n "$cur" ] || { echo "!! $a: clean, but not on a branch — nothing was pushed" >&2; return 1; }
+    if out="$(git -C "$dir" push origin "$cur" 2>&1)"; then
+      echo "$a: clean — pushed $cur"; return 0
+    fi
+    printf '%s\n' "$out" >&2
+    echo "!! $a: clean, but $cur was NOT pushed" >&2
+    return 1
+  fi
+  wip="wip/$a-$(date +%Y%m%d-%H%M)"
+  git -C "$dir" checkout -b "$wip" && git -C "$dir" add -A \
+    && git -C "$dir" commit -m "WIP handoff ($a)" || {
+      echo "!! $a: the work could not be committed on $wip — nothing was pushed" >&2; return 1; }
+  if ! git -C "$dir" push -u origin "$wip"; then
+    echo "!! $a: NOT pushed. The work is committed here, on $wip (from $cur)." >&2
+    echo "   Once the remote answers: git -C $dir push -u origin $wip" >&2
+    return 1
+  fi
+  echo "$a: WIP pushed on $wip (from $cur)"
 }
 
 # Agent-taking verbs omit the name to mean "the agent for $PWD" (need_agent).
@@ -3766,7 +3953,8 @@ case "${1:-help}" in
             # Projects migration as "up starts exactly one agent per run".
             for a in $(squad_agents); do
               up_one "$a" || echo "!! $a: failed to come up — continuing with the rest" >&2
-            done ;;
+            done
+            undo_down_intent ;;
   restart)  shift; mode=""; a_arg=""
             for t in "$@"; do case "$t" in
               --fresh)  mode=fresh ;;
@@ -3778,6 +3966,8 @@ case "${1:-help}" in
             # Same daemon retirement as relaunch_agent — an operator restart
             # must also land daemon code, not just the agent's.
             kill_daemon "$a"
+            # A restart is a hand saying "I want this running", like start.
+            rm -f "$(want_down_flag "$a")" 2>/dev/null || true
             # One-off launch-args override — the roster is never modified here.
             rargs="$(field "$a" 4)"
             case "$mode" in
@@ -3839,16 +4029,19 @@ case "${1:-help}" in
             # placement is told to WANT it down, and the local supervisor's
             # marker says the same — a hand's stop must outlive the next pass
             # of everything that restarts lanes. A stop also spends a hand
-            # start made under a hold.
+            # start made under a hold, and the restart a hold still owed it.
             mkdir -p "$HOME/.mcp-hub" 2>/dev/null
             : > "$(want_down_flag "$a")" 2>/dev/null || true
-            rm -f "$(hold_hand_flag "$a")" 2>/dev/null || true
+            rm -f "$(hold_hand_flag "$a")" "$(hold_stopped_flag "$a")" 2>/dev/null || true
             set_placement_intent "$a" stopped
             if ! tm has-session -t "=$a" 2>/dev/null; then echo "$a already down"; exit 0; fi
             tm kill-session -t "=$a"
             kill_daemon "$a"
             echo "stopped $a (conversation kept — resume with: $CMD start $a  or  $CMD restart $a --resume)" ;;
-  down)     tm kill-server 2>/dev/null || true
+  down)     # INTENT first, as in stop: a stop nobody recorded is undone by
+            # the next pass of everything that restarts lanes.
+            down_intent
+            tm kill-server 2>/dev/null || true
             # The keep-alive daemons are detached (they outlive tmux), so kill
             # them explicitly via their pidfiles and clear the stale claim.
             for a in $(agents); do kill_daemon "$a"; done ;;
@@ -4092,7 +4285,13 @@ case "${1:-help}" in
               # Only the daemon respawn is pane-free, so it stays unguarded.
               # (2026-07-20: learned the hard way — this path restarted the hub
               # agent mid-turn while it was building this very feature.)
+              # "idle" is also what classify_text says of a screen it does not
+              # know, so claude's own footer must be there as well.
               st="$(classify_agent "$a")"
+              if [ "$st" = idle ] \
+                && ! compaction_safe_to_type "$(tm capture-pane -p -t "$a" 2>/dev/null || true)"; then
+                st="on a screen heal does not know (open it and look)"
+              fi
               struck=0; if [ -n "$(find "$flag" -mmin -10 2>/dev/null)" ]; then struck=1; fi
               idle=0; if [ "$st" = "idle" ]; then idle=1; fi
               nudges="$(tr -d '[:space:]' 2>/dev/null < "$ncnt" || true)"
@@ -4156,10 +4355,9 @@ case "${1:-help}" in
                   echo "$a: unwakeable, pane in use ($IN_USE_BY) — /mcp reconnect waits for a quiet pass"
                 else
                   echo "$a: unwakeable on hub — typing /mcp reconnect hub (reopens its wake stream; conversation kept)"
-                  ledger_note "$a" reconnect squad "/mcp reconnect hub"
-                  type_line "$a" "/mcp reconnect hub" \
-                    || echo "!! $a: reconnect send-keys failed/timed out (pane wedged?) — skipping" >&2
-                  printf '%s\n' "$(( reconnects + 1 ))" > "$rcnt" 2>/dev/null || true
+                  rc=0; compaction_type "$a" "/mcp reconnect hub" reconnect || rc=$?
+                  [ "$rc" != 1 ] || echo "!! $a: reconnect not delivered — skipping" >&2
+                  [ "$rc" = 2 ] || printf '%s\n' "$(( reconnects + 1 ))" > "$rcnt" 2>/dev/null || true
                 fi
                 ;;
               nudge)
@@ -4191,11 +4389,12 @@ case "${1:-help}" in
                   # A wedged pane must cost this ONE nudge, not the whole pass
                   # (2026-07-23: an unbounded send-keys here hung heal 2h28m and
                   # blocked all post-deploy recovery behind it).
-                  ledger_note "$a" nudge squad "$nudge"
-                  type_line "$a" "$nudge" \
-                    || echo "!! $a: nudge send-keys failed/timed out (pane wedged?) — skipping" >&2
-                  touch "$flag"
-                  printf '%s\n' "$(( nudges + 1 ))" > "$ncnt" 2>/dev/null || true
+                  rc=0; compaction_type "$a" "$nudge" nudge || rc=$?
+                  [ "$rc" != 1 ] || echo "!! $a: nudge not delivered — skipping" >&2
+                  if [ "$rc" != 2 ]; then   # 2: nothing typed, so no strike and no charge
+                    touch "$flag"
+                    printf '%s\n' "$(( nudges + 1 ))" > "$ncnt" 2>/dev/null || true
+                  fi
                 fi
                 ;;
               *)
@@ -5521,7 +5720,14 @@ print("\n".join(r[2] for r in rows))
                 rows="$(board_scan)"; printf '\033[2J\033[H'; board_paint "$rows"; sleep 3
               done
             else board_paint "$(board_scan)"; fi ;;
-  handoff)  a="$(need_agent "${2:-}")" || exit 1; handoff "$a" ;;
+  handoff)  shift; a_arg=""; yes_arg=""   # squad handoff [agent] [--yes]
+            for x in "$@"; do case "$x" in
+              --yes) yes_arg=yes ;;
+              -*)    echo "!! unknown handoff flag '$x' (valid: --yes)" >&2; exit 1 ;;
+              *)     a_arg="$x" ;;
+            esac; done
+            a="$(need_agent "$a_arg")" || exit 1
+            handoff "$a" "$yes_arg" || exit 1 ;;
   transport) # squad transport <agent|all|workspace <ws>> --to <file.code-workspace>
              #                 [--dest <dir>] [--host <h>] [--port N] [--rsh <cmd>] [--dry-run]
             shift; ws_arg=""; dest_arg=""; a_arg=""; host_arg=""; port_arg=""; rsh_arg=""; dry=0; from_ws=""; bootstrap=0
@@ -6037,7 +6243,8 @@ interact
                                 /model <name> and confirms the cache-invalidation prompt
                                 for you (via answer's fail-closed parser)
   $CMD args [agent] "..."       set the agent's DEFAULT launch args (roster; used by up/restart/heal)
-  $CMD handoff [agent]          commit WIP to wip/<agent>-<date> + push (before switching machines)
+  $CMD handoff [agent] [--yes]  commit WIP to wip/<agent>-<date> + push (before switching machines).
+                                Files git does not track yet are listed, and go only with --yes
 
 workspaces (a "workspace" is a .code-workspace file; the cockpit shows a tab per folder in it)
   $CMD add-folder <dir> [--to <ws>] [--name <agent>] [--hub] [--project <p>]
@@ -6078,7 +6285,10 @@ workspaces (a "workspace" is a .code-workspace file; the cockpit shows a tab per
                                 --delete-worktrees only ever removes TRANSPORTED CLONES — an
                                 agent with no transport-registered identity suffix is
                                 unenrolled and left on disk, so this cannot delete an
-                                original. Clones with unpushed work are kept too, and named.
+                                original. Clones with unpushed work, on any branch or in a
+                                stash, are kept too, and named. The others are MOVED to
+                                ~/.mcp-hub/removed/<date>-<agent>, with Claude's folder for
+                                them; nothing empties that by itself.
                                 Anything destructive needs --yes; without it you get the dry
                                 run and a refusal.
   $CMD ext-align                name the cockpit extension's install dir after its manifest
@@ -6116,6 +6326,7 @@ remote access: --remote-control is armed automatically at launch too, for EVERY
   lane gains it when IT is next restarted; a lane nobody restarts is untouched.
   To keep a lane OFF remote access, add it to "remote_exclude" in
   ~/.mcp-hub/config.json: { "remote_exclude": ["grandpa-dev-vm-1"] }
+  If that file or list can't be read, no lane is given it, and the launch says so.
 EOF
   ;;
 esac

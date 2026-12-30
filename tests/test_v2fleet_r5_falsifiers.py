@@ -806,7 +806,7 @@ class SeatRunner:
         if "send-keys" in cmd and self.rows_at_first_send is None and self.ledger is not None:
             self.rows_at_first_send = len(self.ledger.read_text().splitlines()) if self.ledger.exists() else 0
         if "capture-pane" in cmd:
-            return 0, "● ready\n> F4 edge text\n❯ \n"
+            return 0, "● ready\n> F4 edge text\n❯ \n  ⏵⏵ accept edits on (shift+tab to cycle)\n"
         return 0, ""
 
     def sent(self):
