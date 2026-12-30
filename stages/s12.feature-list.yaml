@@ -1,0 +1,698 @@
+# s12 = record revision 27 of the `v2-fleet` feature set.
+#
+# DERIVED, not hand-written: read from Vortex's own feature list (GET /api/projects/v2-fleet/feature-list)
+# and compared field by field with the parent record (record revision 26)
+# (527f85dc-6cac-4c83-b719-bbbaf96c93c6, sha 0d5b10be75e0cc449b62987d29e53fb49a3613a6dd61384e1bec8be3c4d4e9d8), by staged/stage_record.py: no entry script, the
+# project's agreed features as they are in Vortex. Every other feature is carried and re-earned. Sent as
+# order_as_sent (JSON).
+
+feature_set_key: v2-fleet
+parent: revision 26
+changed:
+- id: j6-mail-is-read-when-the-lane-confirms-it
+  why: F72 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F72's history)
+  files:
+  - src/mcp_hub/server.py
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/receipts.py
+  - src/mcp_hub/seat.py
+  - docs/fleet-operations.md
+  - tests/g1_real_hub.py
+  - tests/test_v2fleet_h2_unread_until_confirmed.py
+  - tests/test_v2fleet_j1_mail_guards.py
+  - tests/test_v2fleet_l1_what_the_last_faults_got_past.py
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_unread_until_confirmed.py
+      tests/test_v2fleet_j1_mail_guards.py tests/test_v2fleet_l1_what_the_last_faults_got_past.py && env
+      MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_delivery_receipts.py
+      tests/test_receipts_track_the_render.py tests/test_stop_hook_noop_drain.py tests/test_drain_record.py
+      tests/test_v2fleet_r11_inbox_once.py
+    success_criteria: An answer sent over the network only offers mail. It is marked read once that lane
+      confirms it, or once the lane's own session file shows it was displayed. Mail can be shown twice
+      and is never lost. Mail a client never confirms stays readable, does not hide new mail, and wakes
+      the lane at most once more. No lane can confirm another's mail, or mail it was never offered.
+- id: j6-a-live-lanes-first-key-claim-comes-from-its-machine
+  why: F73 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F73's history)
+  files:
+  - src/mcp_hub/server.py
+  - src/mcp_hub/session_registry.py
+  - docs/fleet-operations.md
+  - tests/test_v2fleet_h2_first_claim_address.py
+  - tests/test_v2fleet_j1_seat_guards.py
+  - tests/test_v2fleet_l1_what_the_last_faults_got_past.py
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_h2_first_claim_address.py
+      tests/test_v2fleet_j1_seat_guards.py tests/test_v2fleet_l1_what_the_last_faults_got_past.py && env
+      MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_agent_key_client.py
+      tests/test_mh_h1_agent_keys.py
+    success_criteria: While a lane has an open session, a first claim of its key from another machine
+      is refused and changes nothing. If either address is missing or names no machine, the claim goes
+      through and is recorded as unchecked, so a wrong network setting shuts no lane out. Every claim
+      leaves its name and address. A name with no open session is claimed as before, and the operator
+      may claim from anywhere.
+- id: j6-no-start-on-a-store-it-could-not-upgrade
+  why: F78 restated in Vortex and agreed at version 6 (no entry script; its reasons are in F78's history)
+  files:
+  - src/mcp_hub/schema.py
+  - src/mcp_hub/server.py
+  - src/mcp_hub/api_v1.py
+  - src/mcp_hub/lineage.py
+  - src/mcp_hub/tasks.py
+  - tests/test_v2fleet_k2_no_start_on_a_store_it_cannot_upgrade.py
+  - tests/test_v2fleet_l1_what_the_last_faults_got_past.py
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_k2_no_start_on_a_store_it_cannot_upgrade.py
+      tests/test_v2fleet_l1_what_the_last_faults_got_past.py && env MCP_HUB_STATE_DIR=$(mktemp -d) python
+      -m pytest -o pythonpath=src -q tests/test_tasks.py tests/test_lineage_wiring.py tests/test_health_identity.py
+    success_criteria: If any upgrade step fails for a reason other than the column being there already,
+      the hub does not start and its error names that step. A start cut off while it fills the new broadcast
+      marker leaves nothing half done. The health check reads the store first, and answers 503 with the
+      reason when it cannot.
+- id: j6-a-bad-key-file-is-no-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F61 restated in Vortex and agreed at version 9 (no entry script; its reasons are in F61's history).
+    Its fields are unchanged.
+- id: j6-a-bad-marker-names-no-lane
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F56 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F56's history).
+    Its fields are unchanged.
+- id: j6-a-blank-standby-session-is-left-alone
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F84 restated in Vortex and agreed at version 8 (no entry script; its reasons are in F84's history).
+    Its fields are unchanged.
+- id: j6-a-compaction-asks-nothing-of-a-connected-lane
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F83 restated in Vortex and agreed at version 8 (no entry script; its reasons are in F83's history).
+    Its fields are unchanged.
+- id: j6-a-failed-read-is-not-mail
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F77 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F77's history).
+    Its fields are unchanged.
+- id: j6-a-folder-lanes-header-carries-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F55 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F55's history).
+    Its fields are unchanged.
+- id: j6-a-key-header-reads-the-sessions-folder
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F60 restated in Vortex and agreed at version 13 (no entry script; its reasons are in F60's history).
+    Its fields are unchanged.
+- id: j6-a-key-header-says-why
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F58 restated in Vortex and agreed at version 10 (no entry script; its reasons are in F58's history).
+    Its fields are unchanged.
+- id: j6-a-keyed-lanes-inbox-is-read-only-by-that-lane
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F62 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F62's history).
+    Its fields are unchanged.
+- id: j6-a-lane-name-is-never-a-file-path
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F67 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F67's history).
+    Its fields are unchanged.
+- id: j6-a-lanes-key-rebinds-it-after-a-deploy
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F52 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F52's history).
+    Its fields are unchanged.
+- id: j6-a-lanes-key-survives-a-lost-answer
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F71 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F71's history).
+    Its fields are unchanged.
+- id: j6-a-live-lanes-seat-is-not-taken-without-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F64 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F64's history).
+    Its fields are unchanged.
+- id: j6-a-projects-memory-is-its-own-lanes
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F74 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F74's history).
+    Its fields are unchanged.
+- id: j6-a-quiet-lane-outlives-the-idle-limit
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F76 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F76's history).
+    Its fields are unchanged.
+- id: j6-a-refused-inbox-read-is-said-once
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F70 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F70's history).
+    Its fields are unchanged.
+- id: j6-a-returning-listener-replaces-the-dead-one
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F81 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F81's history).
+    Its fields are unchanged.
+- id: j6-a-task-note-tells-the-other-party
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F50 restated in Vortex and agreed at version 9 (no entry script; its reasons are in F50's history).
+    Its fields are unchanged.
+- id: j6-an-offline-lanes-name-needs-its-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F69 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F69's history).
+    Its fields are unchanged.
+- id: j6-another-lane-sees-only-its-own-messages-with-a-lane
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F63 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F63's history).
+    Its fields are unchanged.
+- id: j6-blocker-declarations-secret-scanned
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F29 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F29's history).
+    Its fields are unchanged.
+- id: j6-cockpit-reads-tasks-over-http
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F25 restated in Vortex and agreed at version 10 (no entry script; its reasons are in F25's history).
+    Its fields are unchanged.
+- id: j6-compaction-ask-says-one-thing
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F44 restated in Vortex and agreed at version 17 (no entry script; its reasons are in F44's history).
+    Its fields are unchanged.
+- id: j6-compaction-asked-at-a-measured-cap
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F37 restated in Vortex and agreed at version 18 (no entry script; its reasons are in F37's history).
+    Its fields are unchanged.
+- id: j6-conversation-exemption
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_v2fleet_r5_falsifiers.py); F6 restated in Vortex and agreed at version 16 (no entry script;
+    its reasons are in F6's history). Its fields are unchanged.
+- id: j6-done-is-the-owners-claim
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F19 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F19's history).
+    Its fields are unchanged.
+- id: j6-every-cli-verb-is-dispatched
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F57 restated in Vortex and agreed at version 17 (no entry script; its reasons are in F57's history).
+    Its fields are unchanged.
+- id: j6-every-close-reclaims-dead-transports
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F39 restated in Vortex and agreed at version 14 (no entry script; its reasons are in F39's history).
+    Its fields are unchanged.
+- id: j6-every-connection-carries-the-lanes-key
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F41 restated in Vortex and agreed at version 15 (no entry script; its reasons are in F41's history).
+    Its fields are unchanged.
+- id: j6-every-line-break-in-a-message-body-indented
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F32 restated in Vortex and agreed at version 13 (no entry script; its reasons are in F32's history).
+    Its fields are unchanged.
+- id: j6-every-line-break-in-task-text-marked
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F31 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F31's history).
+    Its fields are unchanged.
+- id: j6-heal-and-supervision-stay-in-bounds
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F38 restated in Vortex and agreed at version 18 (no entry script; its reasons are in F38's history).
+    Its fields are unchanged.
+- id: j6-heal-reconnects-an-idle-lane-before-restarting-it
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F82 restated in Vortex and agreed at version 8 (no entry script; its reasons are in F82's history).
+    Its fields are unchanged.
+- id: j6-hibernation-scanner-parks-only-when-armed
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F36 restated in Vortex and agreed at version 16 (no entry script; its reasons are in F36's history).
+    Its fields are unchanged.
+- id: j6-history-reads-are-short
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F75 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F75's history).
+    Its fields are unchanged.
+- id: j6-hold-carries-kind-and-owner
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F35 restated in Vortex and agreed at version 14 (no entry script; its reasons are in F35's history).
+    Its fields are unchanged.
+- id: j6-honest-counts
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_v2fleet_r5_falsifiers.py); F4 restated in Vortex and agreed at version 16 (no entry script;
+    its reasons are in F4's history). Its fields are unchanged.
+- id: j6-idle-screens-cost-almost-nothing
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F40 restated in Vortex and agreed at version 18 (no entry script; its reasons are in F40's history).
+    Its fields are unchanged.
+- id: j6-inboxed-ask-and-nudge-held-once
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_no_pane_injection.py); F45 restated in Vortex and agreed at version 18 (no entry script;
+    its reasons are in F45's history). Its fields are unchanged.
+- id: j6-jsonl-read-one-record-per-newline
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F33 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F33's history).
+    Its fields are unchanged.
+- id: j6-lane-doorbell-per-lane-opt-in
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F54 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F54's history).
+    Its fields are unchanged.
+- id: j6-lane-sees-its-tasks-at-each-turn
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F49 restated in Vortex and agreed at version 10 (no entry script; its reasons are in F49's history).
+    Its fields are unchanged.
+- id: j6-load-meter-daily
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F1 restated in Vortex and agreed at version 28 (no entry script; its reasons are in F1's history).
+    Its fields are unchanged.
+- id: j6-mail-seen-live-costs-no-turn
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F79 restated in Vortex and agreed at version 5 (no entry script; its reasons are in F79's history).
+    Its fields are unchanged.
+- id: j6-no-pane-injection
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_no_pane_injection.py, tests/test_seat_control_edge.py, tests/test_v2fleet_r5_falsifiers.py);
+    F5 restated in Vortex and agreed at version 19 (no entry script; its reasons are in F5's history).
+    Its fields are unchanged.
+- id: j6-one-claim-wins
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F18 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F18's history).
+    Its fields are unchanged.
+- id: j6-only-a-lane-changes-its-own-state
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F66 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F66's history).
+    Its fields are unchanged.
+- id: j6-only-a-verified-operator-skips-wake-batching
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F65 restated in Vortex and agreed at version 10 (no entry script; its reasons are in F65's history).
+    Its fields are unchanged.
+- id: j6-operator-tasks-need-a-verified-grade
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F23 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F23's history).
+    Its fields are unchanged.
+- id: j6-owners-give-back-requesters-steer
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F22 restated in Vortex and agreed at version 21 (no entry script; its reasons are in F22's history).
+    Its fields are unchanged.
+- id: j6-ported-jsonl-readers-one-record-per-newline
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F43 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F43's history).
+    Its fields are unchanged.
+- id: j6-reassign-refusals-recorded-and-role-first
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F28 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F28's history).
+    Its fields are unchanged.
+- id: j6-self-identifying-hub-connection
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F16 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F16's history).
+    Its fields are unchanged.
+- id: j6-shadow-reads-graded-headers
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F42 restated in Vortex and agreed at version 14 (no entry script; its reasons are in F42's history).
+    Its fields are unchanged.
+- id: j6-squad-who-quiet-poll
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F2 restated in Vortex and agreed at version 22 (no entry script; its reasons are in F2's history).
+    Its fields are unchanged.
+- id: j6-stop-hook-spends-a-turn-only-on-news
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F34 restated in Vortex and agreed at version 18 (no entry script; its reasons are in F34's history).
+    Its fields are unchanged.
+- id: j6-task-graph-and-blockers-visible
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F24 restated in Vortex and agreed at version 15 (no entry script; its reasons are in F24's history).
+    Its fields are unchanged.
+- id: j6-task-ids-out-of-range-refused
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F30 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F30's history).
+    Its fields are unchanged.
+- id: j6-task-is-its-own-record
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F17 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F17's history).
+    Its fields are unchanged.
+- id: j6-task-notices-are-quiet
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F21 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F21's history).
+    Its fields are unchanged.
+- id: j6-task-state-readable
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F20 restated in Vortex and agreed at version 15 (no entry script; its reasons are in F20's history).
+    Its fields are unchanged.
+- id: j6-task-store-upgrade-fails-loudly
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F27 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F27's history).
+    Its fields are unchanged.
+- id: j6-task-text-never-reads-as-the-hubs
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F26 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F26's history).
+    Its fields are unchanged.
+- id: j6-the-doorbell-says-what-it-is-and-if-it-runs
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F59 restated in Vortex and agreed at version 7 (no entry script; its reasons are in F59's history).
+    Its fields are unchanged.
+- id: j6-the-fleets-client-runs-master
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (contract/hooks-pin-presence.json,
+    tests/conftest.py); F51 restated in Vortex and agreed at version 15 (no entry script; its reasons
+    are in F51's history). Its fields are unchanged.
+- id: j6-the-hub-guide-states-the-key-modes-real-default
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F68 restated in Vortex and agreed at version 11 (no entry script; its reasons are in F68's history).
+    Its fields are unchanged.
+- id: j6-the-meters-cpu-bound-counts-its-own-work
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_v2fleet_r5_falsifiers.py); F48 restated in Vortex and agreed at version 9 (no entry script;
+    its reasons are in F48's history). Its fields are unchanged.
+- id: j6-the-scratch-fleet-names-its-own-terminal
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F47 restated in Vortex and agreed at version 9 (no entry script; its reasons are in F47's history).
+    Its fields are unchanged.
+- id: j6-the-suite-closes-the-databases-it-opens
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_v2fleet_j2_suite_closes_only_its_own.py); F80 restated in Vortex and agreed at version
+    8 (no entry script; its reasons are in F80's history). Its fields are unchanged.
+- id: j6-the-tests-pass-the-linter-too
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F46 restated in Vortex and agreed at version 12 (no entry script; its reasons are in F46's history).
+    Its fields are unchanged.
+- id: j6-turn-only-with-content
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py,
+    tests/test_v2fleet_r5_falsifiers.py); F3 restated in Vortex and agreed at version 19 (no entry script;
+    its reasons are in F3's history). Its fields are unchanged.
+- id: j6-unread-ids-for-the-doorbell
+  why: A carried test it runs is modified in this base and declared in its tests_changed_in_base (tests/conftest.py);
+    F53 restated in Vortex and agreed at version 13 (no entry script; its reasons are in F53's history).
+    Its fields are unchanged.
+added:
+- id: j6-a-lane-kept-off-remote-access-stays-off
+  name: A lane the operator keeps off remote access stays off it
+  description: 'TODAY (live since 7 Dec 2026, commit eb2838a1): the launcher adds --remote-control to
+    every lane outside a container when it is next started, unless the lane is listed under remote_exclude
+    in ~/.mcp-hub/config.json. If that file can''t be read, the launcher acts as if nobody were listed
+    and says nothing.
+
+
+    NEW: an unreadable file or a list that isn''t a list of names means no lane gets the flag, and the
+    launcher says why.
+
+
+    LIMITS: a lane that already has the flag in its roster line keeps it, even when it is listed; the
+    operator takes it out by hand. Containers are not touched.'
+  files:
+  - squad/squad
+  - tests/test_remote_access_opt_out.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_remote_access_opt_out.py
+    success_criteria: A lane the operator keeps off remote access stays off it.
+- id: j6-a-hub-error-is-never-a-memory-file
+  name: A hub error is never saved as a lane's memory
+  description: 'WHY: When the hub can''t answer, its error text can be saved over a lane''s memory, and
+    a memory export that failed can be reported as done. WHAT IT DOES: A memory import writes nothing
+    at all when the listing or any file failed, or when a file isn''t the one the listing named. A memory
+    export that lost a file exits 1 and tells no other clone. The files that can be saved still are.
+
+
+    LIMITS: With a hub too old to give hashes, a file swapped after the listing isn''t noticed. When a
+    clone couldn''t be told, the export still counts as saved, because the files are on the hub; the output
+    names the clone.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - src/mcp_hub/cli.py
+  - tests/test_v2fleet_l2_a_hub_error_is_not_a_memory_file.py
+  - tests/test_memory_transfer.py
+  dependencies:
+  - j6-a-projects-memory-is-its-own-lanes
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l2_a_hub_error_is_not_a_memory_file.py
+      tests/test_memory_transfer.py
+    success_criteria: A memory import writes nothing at all when the listing or any file failed, or when
+      a file isn't the one the listing named. A memory export that lost a file exits 1 and tells no other
+      clone. The files that can be saved still are.
+- id: j6-an-unreadable-hub-config-is-left-alone
+  name: A hub settings file that can't be read is left as it was
+  description: 'WHY: One damaged settings file on a machine takes every lane there off the hub the next
+    time any project is added or removed. WHAT IT DOES: Nothing that writes the hub''s settings file on
+    a machine ever replaces one it couldn''t read: it stops, says so and leaves the file as it was. A
+    missing file still starts empty. A good file keeps everything else in it and is swapped in whole.
+
+
+    LIMITS: The command doesn''t mend the file; a person does. The lock holds only between these writers:
+    an editor open on the file can still overwrite it.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - squad/squad
+  - squad/transport-recv
+  - src/mcp_hub/cli.py
+  - tests/test_v2fleet_l3_setup_and_teardown_lose_nothing.py
+  - tests/test_squad_add_folder.py
+  - tests/test_transport_recv.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l3_setup_and_teardown_lose_nothing.py
+      tests/test_squad_add_folder.py tests/test_transport_recv.py
+    success_criteria: 'Nothing that writes the hub''s settings file on a machine ever replaces one it
+      couldn''t read: it stops, says so and leaves the file as it was. A missing file still starts empty.
+      A good file keeps everything else in it and is swapped in whole.'
+- id: j6-taking-a-workspace-down-loses-no-work
+  name: Taking a workspace down never deletes work
+  description: 'WHY: Taking a workspace down can delete work for good. WHAT IT DOES: When a workspace
+    is taken down and its clones are to go too, a clone stays where it is and is named if it has changed
+    or untracked files, a stash, a commit on any branch that was never pushed, or another live git worktree
+    hanging off it. A folder that isn''t a transported clone stays too. Every other clone is moved, with
+    Claude''s folder for it, to a dated folder under ~/.mcp-hub/removed. No clone is deleted.
+
+
+    LIMITS: Nothing empties the holding folder, so it takes disk space until somebody does, and ignored
+    files such as settings with keys are kept in it too. ''Never pushed'' is judged by what this clone
+    knows of the remote; the remote itself isn''t asked. The clone''s trust entry in ~/.claude.json is
+    still deleted, and so is the workspace file when that is asked for.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - squad/squad
+  - squad/vscode-squad-terminals/extension.js
+  - docs/fleet-operations.md
+  - tests/test_v2fleet_l3_setup_and_teardown_lose_nothing.py
+  - tests/test_squad_teardown.py
+  - tests/test_cockpit.py
+  - tests/test_cockpit_menu.py
+  - contract/hooks-pin-presence.json
+  - tests/test_workspace_view.py
+  dependencies: []
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l3_setup_and_teardown_lose_nothing.py
+      tests/test_squad_teardown.py tests/test_cockpit.py tests/test_workspace_view.py tests/test_cockpit_menu.py
+    success_criteria: When a workspace is taken down and its clones are to go too, a clone stays where
+      it is and is named if it has changed or untracked files, a stash, a commit on any branch that was
+      never pushed, or another live git worktree hanging off it. A folder that isn't a transported clone
+      stays too. Every other clone is moved, with Claude's folder for it, to a dated folder under ~/.mcp-hub/removed.
+      No clone is deleted.
+- id: j6-nothing-types-into-an-unknown-screen
+  name: Nothing automatic types into a screen it doesn't know
+  description: 'WHY: An automatic check can press Enter on a question that was meant for a person. WHAT
+    IT DOES: The heal check and the edge type text only where Claude''s own footer is on the screen and
+    no question is, and look again before pressing Enter. The heal check doesn''t relaunch a lane over
+    a screen it doesn''t know. The new-folder question shows as waiting for a person.
+
+
+    LIMITS: The footer is recognised by its words, a list squad has used since October 2026; only the
+    new-folder question''s words are from Claude Code 2.1.356. If a later version changes them, nothing
+    is typed until the code learns the new ones, so lanes would go unhealed, not mistyped. The edge still
+    types into a lane that is mid-turn, on purpose, because Claude queues it. When a question opens after
+    the text, the text stays in the box. An interrupt from the hub is one Escape and isn''t held to this:
+    it goes to any screen that can be read when nobody is at it, so on an open question it dismisses the
+    question. Starting a lane still answers the start-up questions it knows.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - squad/squad
+  - src/mcp_hub/edge.py
+  - tests/test_v2fleet_l4_no_keys_into_an_unknown_screen.py
+  - tests/test_no_pane_injection.py
+  - tests/test_seat_control_edge.py
+  - tests/test_v2fleet_r5_falsifiers.py
+  - contract/hooks-pin-presence.json
+  dependencies:
+  - j6-no-pane-injection
+  - j6-heal-reconnects-an-idle-lane-before-restarting-it
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l4_no_keys_into_an_unknown_screen.py
+      tests/test_no_pane_injection.py tests/test_seat_control_edge.py
+    success_criteria: The heal check and the edge type text only where Claude's own footer is on the screen
+      and no question is, and look again before pressing Enter. The heal check doesn't relaunch a lane
+      over a screen it doesn't know. The new-folder question shows as waiting for a person.
+- id: j6-a-seat-is-not-destroyed-over-unsaved-work
+  name: A seat isn't destroyed while its memory or work is unsaved
+  description: 'WHY: Giving a seat back can destroy its memory and work, and the hub then says they were
+    saved. WHAT IT DOES: A seat isn''t destroyed when its memory couldn''t be saved, when a git repo in
+    its work folder has changed files, a stash or a commit on no remote, or when that couldn''t be checked.
+    It stays and shows as reclaim-stuck with the reason. Only a reclaim typed with --force destroys it
+    anyway, and the record keeps what was lost. The hub never writes ''done'' for a save nobody reported.
+
+
+    LIMITS: Loose files outside a git repo and files a repo ignores aren''t looked for and go with the
+    container, and so do new files in a repo''s inputs folder and its BRIEF.md, because a seat is given
+    those at its start. A container with no memory volume, no agents and no repo of its own counts as
+    a plain service and isn''t checked. A stopped container''s memory isn''t exported: it stays in its
+    volume on that machine, and the record says so. An edge older than this change still destroys whatever
+    happened; the hub then says ''not reported'' and can''t stop it. That a real container is kept isn''t
+    tested here.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - src/mcp_hub/reclaim.py
+  - src/mcp_hub/edge.py
+  - src/mcp_hub/api_v1.py
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/operator_api.py
+  - src/mcp_hub/settings_app.py
+  - docs/fleet-operations.md
+  - docs/hub-api-v1.md
+  - docs/seat-image.md
+  - tests/test_v2fleet_l5_no_destroy_over_unsaved_work.py
+  - tests/test_api_v1.py
+  - tests/test_edge_docker.py
+  - tests/test_cli_placements.py
+  - tests/test_placements_move.py
+  - tests/test_placements_leftovers.py
+  - tests/test_operator_api.py
+  - tests/test_settings_app.py
+  - contract/hooks-pin-presence.json
+  dependencies:
+  - j6-a-hub-error-is-never-a-memory-file
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l5_no_destroy_over_unsaved_work.py
+      tests/test_api_v1.py tests/test_edge_docker.py tests/test_cli_placements.py tests/test_placements_move.py
+      tests/test_placements_leftovers.py tests/test_operator_api.py tests/test_settings_app.py
+    success_criteria: A seat isn't destroyed when its memory couldn't be saved, when a git repo in its
+      work folder has changed files, a stash or a commit on no remote, or when that couldn't be checked.
+      It stays and shows as reclaim-stuck with the reason. Only a reclaim typed with --force destroys
+      it anyway, and the record keeps what was lost. The hub never writes 'done' for a save nobody reported.
+- id: j6-a-hold-holds-and-a-stop-by-hand-sticks
+  name: A hold holds, and a lane stopped by hand stays stopped
+  description: 'WHY: A held lane can start again by itself, a working lane can be cut off mid-turn, and
+    a lane the operator stopped can come back. WHAT IT DOES: A hold survives a failed read of the hub,
+    up to its own end. A held lane is stopped only when its screen shows no turn, or at the ten-minute
+    limit with a true message; a parked lane never gets that hard stop. A prompt and a hold don''t cancel
+    each other. A lane stopped by hand, or by squad down, stays stopped until somebody starts it by hand
+    or with squad up.
+
+
+    LIMITS: Whether a lane is working is judged from its screen; when the screen can''t be read, the stamp
+    decides as before. `squad down` now marks every tmux lane as stopped by hand, so a single lane needs
+    its own start or a squad up afterwards. A seat in a container isn''t stopped by squad down. While
+    the hub can''t be read the supervisor starts nothing, so a lane that stops then stays down until the
+    hub answers. When the hub can''t be read at the moment a lane is stopped by hand or by squad down,
+    the edge isn''t told, and it starts a lane it has a placement for; the command says so.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - squad/squad
+  - src/mcp_hub/edge.py
+  - src/mcp_hub/api_v1.py
+  - docs/seat-control-plane.md
+  - squad/README.md
+  - tests/test_v2fleet_l6_holds_hold.py
+  - tests/test_squad_supervise.py
+  dependencies:
+  - j6-hold-carries-kind-and-owner
+  - j6-heal-and-supervision-stay-in-bounds
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l6_holds_hold.py
+      tests/test_squad_supervise.py
+    success_criteria: A hold survives a failed read of the hub, up to its own end. A held lane is stopped
+      only when its screen shows no turn, or at the ten-minute limit with a true message; a parked lane
+      never gets that hard stop. A prompt and a hold don't cancel each other. A lane stopped by hand,
+      or by squad down, stays stopped until somebody starts it by hand or with squad up.
+- id: j6-a-command-says-what-really-happened
+  name: A command says what really happened, and a prompt is typed once
+  description: 'WHY: Some commands say they worked when they didn''t, and one prompt can be typed into
+    a lane twice. WHAT IT DOES: squad handoff pushes untracked files only with --yes and says pushed only
+    when the push worked. A prompt or an interrupt from the hub is typed at most once, even when its report
+    was lost. mcp-hub send, focus and mute exit 1 with the hub''s own words when it refused, and a refused
+    mute isn''t written down.
+
+
+    LIMITS: At most once also means that an edge stopped in the middle of typing may leave a prompt typed
+    in part or not at all; it is reported as failed, saying it may have been typed, and isn''t typed again.
+    A person has to look. The note is kept for 15 minutes. handoff names untracked files but doesn''t
+    look inside them, so --yes on a file with a key still pushes it.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - squad/squad
+  - src/mcp_hub/cli.py
+  - src/mcp_hub/edge.py
+  - tests/conftest.py
+  - tests/test_v2fleet_l7_says_what_happened.py
+  dependencies:
+  - j6-nothing-types-into-an-unknown-screen
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l7_says_what_happened.py
+    success_criteria: squad handoff pushes untracked files only with --yes and says pushed only when the
+      push worked. A prompt or an interrupt from the hub is typed at most once, even when its report was
+      lost. mcp-hub send, focus and mute exit 1 with the hub's own words when it refused, and a refused
+      mute isn't written down.
+- id: j6-a-hold-stays-what-it-was
+  name: A hold stays readable, and one lane can't change another's state
+  description: 'WHY: A hold can be forgotten or come back by mistake at the hub, and one lane can silence
+    another. WHAT IT DOES: A hold stays live and readable however many actions come after it. A late report
+    on a hold or release that was replaced, ran out or was settled changes nothing. A session registered
+    as one lane can''t set another lane''s focus or description.
+
+
+    LIMITS: A session that is registered as nobody can still set a lane''s focus or description when that
+    lane has no key.
+
+
+    ROUTE TO LIVE: a push to the hub''s master restarts the live hub, so it goes live only with the hub''s
+    next revision, after its seal, its record and the operator''s own yes. The parts in squad and in the
+    edge also reach a machine only when that machine takes the new version. This record is not a go to
+    push.'
+  files:
+  - src/mcp_hub/api_v1.py
+  - src/mcp_hub/server.py
+  - docs/seat-control-plane.md
+  - tests/test_v2fleet_l8_a_hold_stays_what_it_was.py
+  - tests/test_seat_control_plane.py
+  dependencies:
+  - j6-only-a-lane-changes-its-own-state
+  - j6-hold-carries-kind-and-owner
+  phase: 3
+  tags:
+  - backend
+  validation:
+    test_command: env MCP_HUB_STATE_DIR=$(mktemp -d) python -m pytest -o pythonpath=src -q tests/test_v2fleet_l8_a_hold_stays_what_it_was.py
+      tests/test_seat_control_plane.py
+    success_criteria: A hold stays live and readable however many actions come after it. A late report
+      on a hold or release that was replaced, ran out or was settled changes nothing. A session registered
+      as one lane can't set another lane's focus or description.
